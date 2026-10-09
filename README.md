@@ -1,17 +1,39 @@
-# ZK Vault Lite
+# Zero-Knowledge Password Management System with Symmetric Encryption, RSA-Based Secure Credential Sharing, and Digital Signature Integrity Verification
 
-A password vault where **everything is encrypted in your browser** before upload. The server stores
-only ciphertext: it can't read passwords, or even item titles. Users can share items with each other
-using RSA + AES, signed so forgeries are rejected.
+A password manager where **everything is encrypted in your browser** before it is uploaded. The server
+stores only ciphertext: it can't read passwords, or even item titles. Users can share items with each
+other using RSA + AES, and every synced and shared item is digitally signed so tampering is detected.
 
-## Run it
+| Sign in | Vault |
+|---|---|
+| ![Sign-in screen](docs/screenshots/sign-in.png) | ![Vault, light theme](docs/screenshots/vault.png) |
+| **Dark theme** | **On a phone** |
+| ![Vault, dark theme](docs/screenshots/vault-dark.png) | ![Vault on a phone](docs/screenshots/vault-mobile.png) |
+
+## Run it on any computer
+
+Needs **Python 3.10+**, **git**, **curl** and, for the demo and the JS tests, **Node.js 20+**.
+Tested on Linux (Ubuntu). macOS works the same; on Windows use WSL or Git Bash.
 
 ```bash
-./run.sh --demo     # sets up, starts http://127.0.0.1:8000, creates demo users alice_* / bob_*
-./run.sh            # same without demo users
-./run.sh --test     # all tests (python + node crypto tests)
-docker compose up --build      # alternative: run in a hardened container
+git clone https://github.com/aditya-pavale/Zero-Knowledge-Password-Management-System-with-Symmetric-Encryption-RSA-Sharing-and-Signatures.git
+cd Zero-Knowledge-Password-Management-System-with-Symmetric-Encryption-RSA-Sharing-and-Signatures
+./run.sh --demo     # installs everything, creates demo users alice_* / bob_*, starts http://127.0.0.1:8000
 ```
+
+Then open http://127.0.0.1:8000. `run.sh` creates its own virtual environment and database, so nothing else
+needs installing (the first run downloads a few Python packages and can take a few minutes). Other commands:
+
+```bash
+./run.sh            # same, without the demo users (create your own account in the page)
+./run.sh --test     # all tests (python + node crypto tests)
+docker compose up --build      # alternative: a hardened container with PostgreSQL (see docker-compose.yml)
+```
+
+The demo prints the exact usernames (`alice_<suffix>` / `bob_<suffix>`). Their passwords are
+`alice-demo-master-password!` and `bob-demo-master-password?`. They are public, so delete `db.sqlite3` before
+any real use. To make your own account, click "Create an account" (master password: 12+ characters, no
+username inside it, strength "Good" or better; there is no recovery).
 
 To use PostgreSQL instead of SQLite (the Docker setup always does):
 
@@ -19,9 +41,6 @@ To use PostgreSQL instead of SQLite (the Docker setup always does):
 sudo -u postgres psql -c "CREATE USER vault WITH PASSWORD 'vault';" -c "CREATE DATABASE vault OWNER vault;"
 DATABASE_URL=postgres://vault:vault@localhost:5432/vault ./run.sh
 ```
-
-Needs Python 3.10+ (and Node 20+ for `--demo` and the JS tests). Open the page, create an account, add
-an item, then create a second account in a private window and share an item between them.
 
 ## Mapping to the project abstract
 
@@ -104,7 +123,7 @@ baseline against the running container), and the AI analysis in the job summary.
 ## What was cut from the full version
 
 Roles and the admin UI, the analyzer's web tab (it is now a command-line tool) and JWT (sessions are
-used instead). The full version is in `../information_networks/`.
+used instead). The earlier full version is kept in [`archive/full-version/`](archive/full-version).
 
 ## Security notes and known limits
 
