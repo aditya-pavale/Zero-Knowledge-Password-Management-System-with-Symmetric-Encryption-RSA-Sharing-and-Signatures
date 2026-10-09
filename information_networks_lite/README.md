@@ -63,6 +63,8 @@ vault key --AES-256-GCM--> items, and your RSA private keys
   browser. Compare the key fingerprint with the recipient out-of-band before sending.
 * **Audit log**: each entry hashes the previous one, so editing the database is detectable
   (Activity tab).
+* **Account tools** (Settings): change master password, copy your key fingerprints, export a plaintext
+  JSON backup, and permanently delete your account (needs the master password).
 * **Abuse protection**: per-IP rate limit on auth endpoints, and an account lockout after 10 failed
   logins in 15 minutes. Logins never reveal whether a username exists.
 * **Master-password change** re-wraps the vault key (no items are re-encrypted) and logs out every
@@ -90,7 +92,7 @@ baseline against the running container), and the AI analysis in the job summary.
 | File | What |
 |---|---|
 | `vault/models.py` | User, Item, Share, AuditLog |
-| `vault/views.py`, `urls.py` | the whole JSON API (12 endpoints) |
+| `vault/views.py`, `urls.py` | the whole JSON API (15 endpoints) |
 | `vault/crypto.py` | format checks and signature verification for shares and items (server never decrypts) |
 | `frontend/static/js/crypto.js` | all browser cryptography |
 | `frontend/static/js/app.js` | the UI |
@@ -109,7 +111,11 @@ used instead). The full version is in `../information_networks/`.
 Defences added after a review of this code: DEBUG is off unless asked for, a real `DJANGO_SECRET_KEY` is
 required outside local development, malformed input returns 400 (never 500), usernames are
 case-insensitively unique, storage/spam caps (5000 items, 100 pending shares), per-IP and per-user rate
-limits, the client refuses weak Argon2 settings sent by the server, other users' keys are pinned
+limits, wrong-password attempts on password change / account deletion are locked out like logins, the audit
+endpoint is rate-limited and reveals no system-wide numbers, the client refuses weak *and* absurdly large
+Argon2 settings sent by the server, the local dev secret key is random per checkout (never a shared constant),
+browser-side rollback memory is keyed per account so a reset database can't cause a false alarm,
+the UI blocks double submits and reports an expired session calmly (not as tampering), other users' keys are pinned
 (trust-on-first-use) and changes are flagged, the vendored Argon2 build is checked against
 `frontend/static/vendor/SHA256SUMS` by a test, and dialogs are wiped when closed.
 

@@ -165,7 +165,7 @@ def test_public_keys_endpoint(alice, bob):
 
 
 def test_audit_chain_detects_tampering(alice):
-    assert alice.client.get("/api/audit").json()["chain"]["ok"]
+    assert alice.client.get("/api/audit").json()["chain_ok"] is True
     row = AuditLog.objects.first()
     AuditLog.objects.filter(pk=row.pk).update(event="something_else")
     assert not AuditLog.verify()["ok"]
@@ -382,3 +382,75 @@ def test_server_cannot_forge_manifest_for_hidden_item(alice):
     entries = {i["uid"]: i["version"] for i in got["items"]}
     assert not verify_signature(spki(alice.sign), got["manifest"]["signature"],
                                 manifest_message(alice.id, got["manifest"]["seq"], entries.items()))
+
+
+# ---------------------------------------------------------------- review round 2
+
+def _pw_change(client, current):
+    return post(client, "change-password", {
+        "current_auth_hash": current, "new_auth_hash": b64(os.urandom(32)), "kdf_salt": b64(os.urandom(16)),
+        "kdf_memory_kib": 65536, "kdf_iterations": 3, "kdf_parallelism": 1, "protected_vault_key": envelope()})
+
+
+def test_password_change_cannot_be_used_to_guess_the_password(alice):
+    codes = [_pw_change(alice.client, b64(os.urandom(32))).status_code for _ in range(8)]
+    assert codes[:5] == [400] * 5 and set(codes[5:]) == {429}
+    assert _pw_change(alice.client, alice.auth_hash).status_code == 429  # even the right one is locked for now
+
+
+def test_delete_account_needs_the_password_and_removes_everything(alice, bob):
+    from vault.models import Item, Share, User
+    alice.create()
+    post(alice.client, "shares", alice.share_body("bob"))
+    assert post(alice.client, "delete-account", {"auth_hash": b64(os.urandom(32))}).status_code == 400
+    assert User.objects.filter(username="alice").exists()
+    assert post(alice.client, "delete-account", {"auth_hash": alice.auth_hash}).status_code == 200
+    assert not User.objects.filter(username="alice").exists()
+    assert Item.objects.count() == 0 and Share.objects.count() == 0
+    assert alice.client.get("/api/me").status_code == 401                      # session is gone too
+    assert post(Client(), "login", {"username": "alice", "auth_hash": alice.auth_hash}).status_code == 401
+    assert bob.client.get("/api/me").status_code == 200                        # others unaffected
+
+
+def test_delete_account_is_lockout_protected(alice):
+    for _ in range(5):
+        post(alice.client, "delete-account", {"auth_hash": b64(os.urandom(32))})
+    assert post(alice.client, "delete-account", {"auth_hash": alice.auth_hash}).status_code == 429
+
+
+def test_audit_is_rate_limited_and_reveals_no_global_numbers(alice, bob):
+    body = alice.client.get("/api/audit").json()
+    assert set(body) == {"events", "chain_ok"}                                 # no counts / row ids of the whole system
+    codes = [alice.client.get("/api/audit").status_code for _ in range(35)]
+    assert 429 in codes
+
+
+def test_audit_chain_status_reflects_tampering_after_cache_expiry(alice):
+    from django.core.cache import cache
+    from vault.models import AuditLog
+    AuditLog.objects.filter(pk=AuditLog.objects.first().pk).update(event="edited")
+    cache.clear()
+    assert alice.client.get("/api/audit").json()["chain_ok"] is False
+
+
+def test_secret_key_is_not_a_shared_constant(tmp_path, monkeypatch):
+    """Outside pytest the dev key is random per checkout; production must supply its own."""
+    import importlib, sys
+    import config.settings as settings
+    monkeypatch.delitem(sys.modules, "pytest")
+    monkeypatch.setattr(settings, "BASE_DIR", tmp_path)
+    key1 = settings._dev_secret_key()
+    assert len(key1) >= 60 and key1 != "dev-only-insecure-key"
+    assert settings._dev_secret_key() == key1                                  # stable for the checkout
+    assert oct((tmp_path / ".dev_secret_key").stat().st_mode)[-3:] == "600"
+
+
+def test_recycled_username_does_not_inherit_the_old_owners_history(alice):
+    from vault.models import AuditLog
+    alice.create()
+    assert any(e["event"] == "item_create" for e in alice.client.get("/api/audit").json()["events"])
+    assert post(alice.client, "delete-account", {"auth_hash": alice.auth_hash}).status_code == 200
+    again = Person("alice")                                   # a different person takes the freed name
+    events = [e["event"] for e in again.client.get("/api/audit").json()["events"]]
+    assert events == ["register"], events                     # none of the previous owner's events
+    assert AuditLog.objects.filter(event="item_create").exists()  # (the log itself is kept intact for the chain)

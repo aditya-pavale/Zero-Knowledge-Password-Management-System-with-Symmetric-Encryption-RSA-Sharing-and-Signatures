@@ -59,6 +59,12 @@ def throttled(request, scope, limit=20, window=60):
 
 
 LOCKOUT_FAILURES, LOCKOUT_WINDOW = 10, timedelta(minutes=15)
+SENSITIVE_FAILURES = 5  # wrong "current password" attempts allowed in LOCKOUT_WINDOW for password change / delete
+
+
+def locked_out(username, event, limit):
+    since = timezone.now() - LOCKOUT_WINDOW
+    return AuditLog.objects.filter(actor=username, event=event, timestamp__gte=since).count() >= limit
 
 
 def fail(detail, status):
@@ -127,9 +133,7 @@ def login_view(request, body):
     if throttled(request, "auth"):
         return fail("Too many requests.", 429)
     username = str(body.get("username", ""))[:64]
-    recent = AuditLog.objects.filter(actor=username, event="login_failed",
-                                     timestamp__gte=timezone.now() - LOCKOUT_WINDOW).count()
-    if recent >= LOCKOUT_FAILURES:
+    if locked_out(username, "login_failed", LOCKOUT_FAILURES):
         AuditLog.record("login_locked", username)
         return fail("Too many failed attempts. Try again in 15 minutes.", 429)
     user = authenticate(request, username=username, password=str(body.get("auth_hash", "")))
@@ -152,6 +156,8 @@ def logout_view(request, body):
 def change_password(request, body):
     """Re-wrap the vault key under a new master password; every other session is logged out."""
     user = request.user
+    if locked_out(user.username, "password_change_failed", SENSITIVE_FAILURES):
+        return fail("Too many wrong attempts. Try again in 15 minutes.", 429)
     if not user.check_password(str(body.get("current_auth_hash", ""))):
         AuditLog.record("password_change_failed", user.username)
         return fail("Current master password is wrong.", 400)
@@ -168,6 +174,22 @@ def change_password(request, body):
     update_session_auth_hash(request, user)  # keeps this session; Django invalidates all others
     AuditLog.record("password_change", user.username)
     return user.profile()
+
+
+@api("POST")
+def delete_account(request, body):
+    """Permanently delete the account with all its items and shares (needs the master password)."""
+    user = request.user
+    if locked_out(user.username, "account_delete_failed", SENSITIVE_FAILURES):
+        return fail("Too many wrong attempts. Try again in 15 minutes.", 429)
+    if not user.check_password(str(body.get("auth_hash", ""))):
+        AuditLog.record("account_delete_failed", user.username)
+        return fail("Master password is wrong.", 400)
+    name = user.username
+    logout(request)
+    user.delete()  # cascades to items and shares
+    AuditLog.record("account_deleted", name)
+    return {}
 
 
 @api("GET")
@@ -336,8 +358,20 @@ def share_detail(request, body, pk):
 
 # ------------------------------------------------------------------ audit
 
+def chain_intact():
+    """Whole-table check, so cache it for a minute instead of scanning on every request."""
+    ok = cache.get("audit-chain-ok")
+    if ok is None:
+        ok = AuditLog.verify()["ok"]
+        cache.set("audit-chain-ok", ok, 60)
+    return ok
+
+
 @api("GET")
 def audit(request, body):
-    rows = AuditLog.objects.filter(actor=request.user.username).order_by("-id")[:100]
+    if throttled(request, f"audit{request.user.pk}", limit=30):
+        return fail("Too many requests.", 429)
+    # only events since THIS account was created: a recycled username must not show a previous owner's history
+    rows = AuditLog.objects.filter(actor=request.user.username, timestamp__gte=request.user.date_joined).order_by("-id")[:100]
     return {"events": [{"time": r.timestamp.isoformat(), "event": r.event, "detail": r.detail} for r in rows],
-            "chain": AuditLog.verify()}
+            "chain_ok": chain_intact()}  # a yes/no only: no system-wide counts or ids are revealed
