@@ -30,7 +30,7 @@ an item, then create a second account in a private window and share an item betw
 | Client-side symmetric encryption before cloud sync | AES-256-GCM in the browser (Web Crypto); server stores only ciphertext |
 | Key derived from the master password (PBKDF2 / Argon2) | Argon2id (64 MiB, 3 passes) + HKDF; the encryption key never leaves the browser |
 | RSA-wrapped session key for sharing | random AES key per share, wrapped with the recipient's RSA-OAEP public key |
-| Digital signatures for origin and integrity of **synced and shared** data | RSA-PSS on shares *and* on every synced item; verified by server and browser |
+| Digital signatures for origin and integrity of **synced and shared** data | RSA-PSS on shares, on every synced item, and on a manifest of the whole vault; verified by server and browser |
 | Server only handles auth and ciphertext | Django: validates formats, verifies signatures, never decrypts |
 | PostgreSQL storing blobs, salts, public keys | PostgreSQL via `DATABASE_URL` (Docker uses it); SQLite only for zero-setup local use |
 | Web Crypto API client, OpenSSL-backed server utilities | `crypto.subtle` + vendored Argon2 WASM; Python `cryptography` (OpenSSL) |
@@ -49,6 +49,10 @@ vault key --AES-256-GCM--> items, and your RSA private keys
   UUID, a version number and the ciphertext. The server verifies the signature on every write (so a
   stolen session without your keys can't write items); your browser verifies it again on every read, so
   modified, swapped or replayed-under-another-id items are rejected and shown as "rejected".
+* **Signed manifest.** The owner also signs the complete list of items and versions after every change
+  (in the same database transaction as the change). On every load the browser checks that list against
+  what the server returned, so items that were *hidden, deleted, added, swapped or rolled back* are
+  detected on any device and the vault refuses edits until you investigate.
 * **Login** sends only a derived hash, never the password. The key that decrypts your data comes from a
   different branch of the derivation, so the server can't compute it.
 * **Sharing**: a random AES key encrypts the item, RSA-OAEP wraps that key for the recipient, and the
@@ -111,9 +115,9 @@ What this design **cannot** protect against (true of any web-based zero-knowledg
 * A compromised or malicious server can serve malicious JavaScript. CSP, no third-party scripts and the
   hash check reduce the risk but can't remove it.
 * The first time you see someone's key you must trust it: compare fingerprints out-of-band.
-* A server can still *hide or delete* your items, or replay an older signed version: your browser flags a
-  lower version than it has seen before, but a brand-new device can't know (a signed manifest of all
-  items would be needed to close this).
+* A server can't silently hide, delete or alter items (the signed manifest catches it), but it *can*
+  present an older complete state (items and manifest together) to a device that has never seen a newer
+  one. A browser that has seen a newer state remembers it and refuses the older one.
 * A database owner can rewrite the whole audit chain. It detects casual edits, not a determined one.
 * A forgotten master password can't be recovered.
 * Lockout lets anyone lock out a known username for 15 minutes.

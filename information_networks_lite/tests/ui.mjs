@@ -2,7 +2,8 @@
 //   npm i playwright-core            # once, anywhere on your NODE_PATH
 //   ./run.sh &                       # server on :8000 with an EMPTY database (rm db.sqlite3 first)
 //   BASE=http://127.0.0.1:8000 CHROME=/usr/bin/google-chrome node tests/ui.mjs
-//   (optional) TAMPER_CMD / UNTAMPER_CMD: shell commands that corrupt / restore a stored ciphertext
+//   (optional) TAMPER_CMD / UNTAMPER_CMD: shell commands that corrupt / restore a stored signature
+//   (optional) HIDE_CMD / UNHIDE_CMD: shell commands that secretly hide / restore an item in the database
 // Not part of `./run.sh --test` because it needs a browser and a fresh database.
 import { execSync } from "node:child_process";
 import { chromium } from "playwright-core";
@@ -68,6 +69,13 @@ try {
     await A.getByRole("heading", { name: /rejected: signature invalid/ }).waitFor(T);
     execSync(process.env.UNTAMPER_CMD);   // restore, so the rest of the flow continues
   });
+  if (process.env.HIDE_CMD) await step("an item secretly hidden by the server is detected", async () => {
+    execSync(process.env.HIDE_CMD);
+    await A.getByRole("button", { name: "Activity", exact: true }).click();
+    await A.getByRole("button", { name: "Vault", exact: true }).click();
+    await A.getByText("Vault integrity check FAILED").waitFor(T);
+    execSync(process.env.UNHIDE_CMD);
+  });
   await step("reload -> must log in again -> item decrypts", async () => {
     await A.reload();
     await A.locator("#u").waitFor();
@@ -102,6 +110,7 @@ try {
     await B.getByRole("button", { name: "Shares", exact: true }).click();
     await B.getByRole("heading", { name: "My Bank" }).waitFor(T);
     await B.getByRole("button", { name: "Save to my vault" }).click();
+    await B.locator("#toast", { hasText: "Saved to your vault" }).waitFor(T);
     await B.getByRole("button", { name: "Vault", exact: true }).click();
     await B.getByRole("heading", { name: "My Bank" }).waitFor(T);
   });

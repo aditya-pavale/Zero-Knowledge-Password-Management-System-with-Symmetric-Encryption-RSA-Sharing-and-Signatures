@@ -42,18 +42,26 @@ console.log(`created ${alice.user.username} / ${bob.user.username} (passwords: a
 
 const item = { title: "Demo: email", username: "alice@example.com", password: "s3cret-demo-pw", url: "https://mail.example.com", notes: "" };
 const uid = globalThis.crypto.randomUUID();
-const seal = (version, it) => c.sealItem({ vaultKey: alice.keys.vaultKey, signingPrivateKey: alice.keys.signingPrivateKey, userId: alice.user.id, uid, version, item: it });
-const stored = await alice.api("POST", "/items", await seal(1, item));
+const userId = alice.user.id, signingPublicKey = alice.user.signing_public_key;
+const mk = { vaultKey: alice.keys.vaultKey, signingPrivateKey: alice.keys.signingPrivateKey, userId };
+const manifest = async (seq, entries) => ({ seq, signature: await c.signManifest({ signingPrivateKey: mk.signingPrivateKey, userId, seq, entries: new Map(entries) }) });
+const seal = async (id, version, it, seq, entries) => ({ ...(await c.sealItem({ ...mk, uid: id, version, item: it })), manifest: await manifest(seq, entries) });
+
+const stored = await alice.api("POST", "/items", await seal(uid, 1, item, 1, [[uid, 1]]));
 assert.ok(!JSON.stringify(stored).includes("s3cret"), "server must only hold ciphertext");
-const [back] = await alice.api("GET", "/items");
-const open = (record) => c.openItem({ vaultKey: alice.keys.vaultKey, signingPublicKey: alice.user.signing_public_key, userId: alice.user.id, record });
+const { items: [back], manifest: m1 } = await alice.api("GET", "/items");
+const open = (record) => c.openItem({ vaultKey: mk.vaultKey, signingPublicKey, userId, record });
 assert.deepEqual(await open(back), item);
-console.log("item: encrypted + signed in JS, stored, fetched, verified, decrypted ✓");
-const fresh = await c.sealItem({ vaultKey: alice.keys.vaultKey, signingPrivateKey: alice.keys.signingPrivateKey, userId: alice.user.id, uid: globalThis.crypto.randomUUID(), version: 1, item });
+assert.ok(await c.verifyManifest({ signingPublicKey, userId, seq: m1.seq, entries: new Map([[uid, 1]]), signature: m1.signature }));
+console.log("item: encrypted + signed in JS, stored, fetched, verified (item + manifest), decrypted ✓");
+
+const fresh = await seal(globalThis.crypto.randomUUID(), 1, item, 2, []);
 await assert.rejects(alice.api("POST", "/items", { ...fresh, signature: back.signature }), /signature/);
-await alice.api("PUT", `/items/${back.id}`, await seal(2, { ...item, notes: "edited" }));
-await assert.rejects(alice.api("PUT", `/items/${back.id}`, await seal(2, item)), /conflict/);
-console.log("server rejects forged signatures and stale versions ✓");
+await alice.api("PUT", `/items/${back.id}`, await seal(uid, 2, { ...item, notes: "edited" }, 2, [[uid, 2]]));
+await assert.rejects(alice.api("PUT", `/items/${back.id}`, await seal(uid, 2, item, 3, [[uid, 2]])), /conflict/);
+await assert.rejects(alice.api("PUT", `/items/${back.id}`, await seal(uid, 3, item, 2, [[uid, 3]])), /changed on another device/);
+await assert.rejects(alice.api("PUT", `/items/${back.id}`, await seal(uid, 3, item, 3, [])), /manifest/);
+console.log("server rejects forged signatures, stale versions/sequence numbers and wrong manifests ✓");
 
 const bobKeys = await alice.api("GET", `/users/${bob.user.username}/keys`);
 assert.equal(await c.fingerprint(bobKeys.encryption_public_key), bobKeys.fingerprint);

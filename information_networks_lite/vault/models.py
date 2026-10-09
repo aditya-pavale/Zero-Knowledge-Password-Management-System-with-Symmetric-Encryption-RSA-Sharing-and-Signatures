@@ -22,6 +22,10 @@ class User(AbstractUser):
     encrypted_encryption_private_key = models.TextField()
     signing_public_key = models.TextField()                  # RSA-PSS: sign shares
     encrypted_signing_private_key = models.TextField()
+    # Signed manifest of all items (see views._mutate_items): lets any device detect hidden,
+    # deleted, replaced or rolled-back items. seq 0 = empty vault, no signature yet.
+    manifest_seq = models.PositiveIntegerField(default=0)
+    manifest_signature = models.TextField(blank=True, default="")
 
     PROFILE_FIELDS = ["id", "username", "kdf_salt", "kdf_memory_kib", "kdf_iterations", "kdf_parallelism",
                       "protected_vault_key", "encryption_public_key", "encrypted_encryption_private_key",

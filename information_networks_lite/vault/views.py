@@ -12,7 +12,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from django.shortcuts import render
@@ -199,51 +199,99 @@ def _envelope(body):
 UID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+class Conflict(Exception):
+    """The vault changed since the client last looked (another device/tab)."""
+
+
 def _signed_item(user, body, uid, version):
     """Check iv/ciphertext format and that `user` signed exactly (uid, version, iv, ciphertext)."""
     iv, ct = _envelope(body)
     message = crypto.item_signing_message(user.pk, uid, version, iv, ct)
     if not crypto.verify_signature(user.signing_public_key, body["signature"], message):
-        AuditLog.record("item_bad_signature", user.username, uid=uid)
         raise ValueError("Invalid item signature.")
     return iv, ct, body["signature"]
 
 
+def _mutate_items(request, body, event, apply):
+    """Apply one item change AND the matching signed manifest in a single transaction.
+
+    The client sends the manifest (seq + signature) for the vault *as it will be after the change*.
+    We rebuild that item list from the database, so the stored manifest always describes the real
+    contents, and any device can later notice if items were hidden, deleted, swapped or rolled back.
+    """
+    manifest = body["manifest"]
+    seq, signature = manifest["seq"], manifest["signature"]
+    try:
+        with transaction.atomic():
+            user = User.objects.select_for_update().get(pk=request.user.pk)  # serialize writers per user
+            if type(seq) is not int or seq != user.manifest_seq + 1:
+                raise Conflict
+            result = apply(user)
+            entries = user.items.values_list("uid", "version")
+            if not crypto.verify_signature(user.signing_public_key, signature,
+                                           crypto.manifest_message(user.pk, seq, entries)):
+                raise ValueError("Invalid vault manifest signature.")
+            user.manifest_seq, user.manifest_signature = seq, signature
+            user.save(update_fields=["manifest_seq", "manifest_signature"])
+    except Conflict:
+        return fail("The vault changed on another device. Reload and try again.", 409)
+    except ValueError as exc:
+        AuditLog.record("item_rejected", request.user.username, why=str(exc)[:80])
+        raise
+    AuditLog.record(event, request.user.username, **result)
+    return result
+
+
 @api("GET", "POST")
 def items(request, body):
+    user = request.user
     if request.method == "GET":
-        return [i.data() for i in request.user.items.order_by("-updated_at")]
-    if throttled(request, f"write{request.user.pk}", limit=120):
+        return {"items": [i.data() for i in user.items.order_by("-updated_at")],
+                "manifest": {"seq": user.manifest_seq, "signature": user.manifest_signature}}
+    if throttled(request, f"write{user.pk}", limit=120):
         return fail("Too many requests.", 429)
-    if request.user.items.count() >= MAX_ITEMS:
-        raise ValueError("Item limit reached.")
     uid = body["uid"]
     if not isinstance(uid, str) or not UID_RE.match(uid) or body["version"] != 1:
         raise ValueError("Bad item id or version.")
-    if request.user.items.filter(uid=uid).exists():
-        raise ValueError("Item already exists.")
-    iv, ct, sig = _signed_item(request.user, body, uid, 1)
-    item = Item.objects.create(owner=request.user, uid=uid, version=1, iv=iv, ciphertext=ct, signature=sig)
-    AuditLog.record("item_create", request.user.username, item=item.id)
-    return JsonResponse(item.data(), status=201)
+
+    def create(u):
+        if u.items.count() >= MAX_ITEMS:
+            raise ValueError("Item limit reached.")
+        if u.items.filter(uid=uid).exists():
+            raise ValueError("Item already exists.")
+        iv, ct, sig = _signed_item(u, body, uid, 1)
+        item = Item.objects.create(owner=u, uid=uid, version=1, iv=iv, ciphertext=ct, signature=sig)
+        return {"item": item.id}
+
+    result = _mutate_items(request, body, "item_create", create)
+    if isinstance(result, JsonResponse):
+        return result
+    return JsonResponse(Item.objects.get(pk=result["item"]).data(), status=201)
 
 
 @api("PUT", "DELETE")
 def item_detail(request, body, pk):
-    item = request.user.items.filter(pk=pk).first()  # scoped to the owner: others' ids are 404
-    if item is None:
+    if not request.user.items.filter(pk=pk).exists():  # scoped to the owner: others' ids are 404
         return fail("Not found.", 404)
-    if request.method == "DELETE":
-        item.delete()
-        AuditLog.record("item_delete", request.user.username, item=pk)
-        return {}
-    if body["version"] != item.version + 1:  # also rejects stale writes from an out-of-date tab/device
-        raise ValueError(f"Version conflict: expected {item.version + 1}.")
-    item.iv, item.ciphertext, item.signature = _signed_item(request.user, body, item.uid, item.version + 1)
-    item.version += 1
-    item.save()
-    AuditLog.record("item_update", request.user.username, item=pk)
-    return item.data()
+
+    def delete(u):
+        u.items.get(pk=pk).delete()
+        return {"item": pk}
+
+    def update(u):
+        item = u.items.get(pk=pk)
+        if body["version"] != item.version + 1:  # also rejects stale writes from an out-of-date device
+            raise ValueError(f"Version conflict: expected {item.version + 1}.")
+        item.iv, item.ciphertext, item.signature = _signed_item(u, body, item.uid, item.version + 1)
+        item.version += 1
+        item.save()
+        return {"item": pk}
+
+    result = _mutate_items(request, body, "item_delete" if request.method == "DELETE" else "item_update",
+                           delete if request.method == "DELETE" else update)
+    if isinstance(result, JsonResponse):
+        return result
+    return {} if request.method == "DELETE" else Item.objects.get(pk=pk).data()
 
 
 # ------------------------------------------------------------------ sharing
