@@ -1,0 +1,273 @@
+"""The whole JSON API. Auth is Django's session cookie + CSRF header; the "password" the server
+receives is already an HKDF-derived auth hash, never the master password."""
+import base64
+import hashlib
+import hmac
+import json
+from datetime import timedelta
+from functools import wraps
+
+from django.conf import settings
+from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError
+from django.http import JsonResponse
+from django.utils import timezone
+from django.shortcuts import render
+from django.views.decorators.csrf import ensure_csrf_cookie
+
+from . import crypto
+from .models import AuditLog, Item, Share, User
+
+KDF = {"kdf_memory_kib": 65536, "kdf_iterations": 3, "kdf_parallelism": 1}
+MAX_ITEMS, MAX_INBOX = 5000, 100  # storage / spam caps per user
+
+
+@ensure_csrf_cookie
+def index(request):
+    return render(request, "index.html")
+
+
+def api(*methods, auth=True):
+    """Parse JSON body, enforce method/login, turn ValueError into a 400."""
+    def deco(fn):
+        @wraps(fn)
+        def view(request, **kwargs):
+            if request.method not in methods:
+                return JsonResponse({"detail": "Method not allowed"}, status=405)
+            if auth and not request.user.is_authenticated:
+                return JsonResponse({"detail": "Login required"}, status=401)
+            try:
+                body = json.loads(request.body or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("JSON object expected")
+                result = fn(request, body, **kwargs)
+            except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as exc:  # malformed input is a 400, never a 500
+                return JsonResponse({"detail": str(exc) or "Bad request"}, status=400)
+            return result if hasattr(result, "status_code") else JsonResponse(result, safe=False)
+        return view
+    return deco
+
+
+def throttled(request, scope, limit=20, window=60):
+    """Per-IP rate limit (in-process cache; use a shared cache when running several workers)."""
+    key = f"rl:{scope}:{request.META.get('REMOTE_ADDR')}"
+    cache.add(key, 0, window)
+    return cache.incr(key) > limit
+
+
+LOCKOUT_FAILURES, LOCKOUT_WINDOW = 10, timedelta(minutes=15)
+
+
+def fail(detail, status):
+    return JsonResponse({"detail": detail}, status=status)
+
+
+# ------------------------------------------------------------------ accounts
+
+@api("GET", auth=False)
+def health(request, body):
+    return {"status": "ok"}
+
+
+@api("GET", auth=False)
+def kdf_defaults(request, body):
+    return KDF
+
+
+@api("POST", auth=False)
+def prelogin(request, body):
+    """Unknown users get a deterministic fake salt, so this can't be used to list accounts."""
+    if throttled(request, "auth"):
+        return fail("Too many requests.", 429)
+    username = str(body.get("username", ""))[:64]
+    user = User.objects.filter(username=username).first()
+    if user:
+        return {k: getattr(user, k) for k in ("kdf_salt", *KDF)}
+    fake = hmac.new(settings.SECRET_KEY.encode(), f"prelogin:{username}".encode(), hashlib.sha256).digest()[:16]
+    return {"kdf_salt": base64.b64encode(fake).decode(), **KDF}
+
+
+@api("POST", auth=False)
+def register(request, body):
+    if throttled(request, "auth"):
+        return fail("Too many requests.", 429)
+    crypto.b64(body["auth_hash"], exact=32)
+    crypto.b64(body["kdf_salt"], exact=16)
+    for f in ("protected_vault_key", "encrypted_encryption_private_key", "encrypted_signing_private_key"):
+        crypto.check_envelope(body[f])
+    crypto.rsa_public_key(body["encryption_public_key"])
+    crypto.rsa_public_key(body["signing_public_key"])
+    mem, iters, par = (int(body[k]) for k in KDF)
+    if not (19456 <= mem <= 1048576 and 2 <= iters <= 20 and 1 <= par <= 8):
+        raise ValueError("KDF parameters out of range")
+    if not isinstance(body["username"], str):
+        raise ValueError("username must be a string")
+    if User.objects.filter(username__iexact=body["username"]).exists():  # "Alice" vs "alice" would invite impersonation
+        raise ValueError("Username already taken")
+    user = User(username=body["username"], kdf_memory_kib=mem, kdf_iterations=iters, kdf_parallelism=par,
+                **{f: body[f] for f in ("kdf_salt", "protected_vault_key", "encryption_public_key",
+                                        "encrypted_encryption_private_key", "signing_public_key",
+                                        "encrypted_signing_private_key")})
+    user.full_clean(exclude=["password"])
+    user.set_password(body["auth_hash"])
+    try:
+        user.save()
+    except IntegrityError:
+        raise ValueError("Username already taken") from None
+    login(request, user)
+    AuditLog.record("register", user.username)
+    return user.profile()
+
+
+@api("POST", auth=False)
+def login_view(request, body):
+    if throttled(request, "auth"):
+        return fail("Too many requests.", 429)
+    username = str(body.get("username", ""))[:64]
+    recent = AuditLog.objects.filter(actor=username, event="login_failed",
+                                     timestamp__gte=timezone.now() - LOCKOUT_WINDOW).count()
+    if recent >= LOCKOUT_FAILURES:
+        AuditLog.record("login_locked", username)
+        return fail("Too many failed attempts. Try again in 15 minutes.", 429)
+    user = authenticate(request, username=username, password=str(body.get("auth_hash", "")))
+    if user is None:  # same answer for "no such user" and "wrong password"
+        AuditLog.record("login_failed", username)
+        return fail("Invalid username or password.", 401)
+    login(request, user)
+    AuditLog.record("login", username)
+    return user.profile()
+
+
+@api("POST")
+def logout_view(request, body):
+    AuditLog.record("logout", request.user.username)
+    logout(request)
+    return {}
+
+
+@api("POST")
+def change_password(request, body):
+    """Re-wrap the vault key under a new master password; every other session is logged out."""
+    user = request.user
+    if not user.check_password(str(body.get("current_auth_hash", ""))):
+        AuditLog.record("password_change_failed", user.username)
+        return fail("Current master password is wrong.", 400)
+    crypto.b64(body["new_auth_hash"], exact=32)
+    crypto.b64(body["kdf_salt"], exact=16)
+    crypto.check_envelope(body["protected_vault_key"])
+    mem, iters, par = (int(body[k]) for k in KDF)
+    if not (19456 <= mem <= 1048576 and 2 <= iters <= 20 and 1 <= par <= 8):
+        raise ValueError("KDF parameters out of range")
+    user.kdf_salt, user.protected_vault_key = body["kdf_salt"], body["protected_vault_key"]
+    user.kdf_memory_kib, user.kdf_iterations, user.kdf_parallelism = mem, iters, par
+    user.set_password(body["new_auth_hash"])
+    user.save()
+    update_session_auth_hash(request, user)  # keeps this session; Django invalidates all others
+    AuditLog.record("password_change", user.username)
+    return user.profile()
+
+
+@api("GET")
+def me(request, body):
+    return request.user.profile()
+
+
+@api("GET")
+def public_keys(request, body, username):
+    """Recipient's public keys. Users compare the fingerprint out-of-band to catch a swapped key."""
+    if throttled(request, "lookup", limit=30):
+        return fail("Too many requests.", 429)
+    user = User.objects.filter(username=username).first()
+    if user is None:
+        return fail("No such user.", 404)
+    return {"username": user.username, "encryption_public_key": user.encryption_public_key,
+            "fingerprint": crypto.fingerprint(user.encryption_public_key),
+            "signing_fingerprint": crypto.fingerprint(user.signing_public_key)}
+
+
+# ------------------------------------------------------------------ vault items
+
+def _envelope(body):
+    crypto.b64(body["iv"], exact=12)
+    crypto.b64(body["ciphertext"], min_len=17, max_len=64 * 1024)
+    return body["iv"], body["ciphertext"]
+
+
+@api("GET", "POST")
+def items(request, body):
+    if request.method == "GET":
+        return [i.data() for i in request.user.items.order_by("-updated_at")]
+    if throttled(request, f"write{request.user.pk}", limit=120):
+        return fail("Too many requests.", 429)
+    if request.user.items.count() >= MAX_ITEMS:
+        raise ValueError("Item limit reached.")
+    iv, ct = _envelope(body)
+    item = Item.objects.create(owner=request.user, iv=iv, ciphertext=ct)
+    AuditLog.record("item_create", request.user.username, item=item.id)
+    return JsonResponse(item.data(), status=201)
+
+
+@api("PUT", "DELETE")
+def item_detail(request, body, pk):
+    item = request.user.items.filter(pk=pk).first()  # scoped to the owner: others' ids are 404
+    if item is None:
+        return fail("Not found.", 404)
+    if request.method == "DELETE":
+        item.delete()
+        AuditLog.record("item_delete", request.user.username, item=pk)
+        return {}
+    item.iv, item.ciphertext = _envelope(body)
+    item.save()
+    AuditLog.record("item_update", request.user.username, item=pk)
+    return item.data()
+
+
+# ------------------------------------------------------------------ sharing
+
+@api("GET", "POST")
+def shares(request, body):
+    me = request.user
+    if request.method == "GET":
+        return {"inbox": [s.data() for s in Share.objects.filter(recipient=me).select_related("sender", "recipient")],
+                "sent": [s.data() for s in Share.objects.filter(sender=me).select_related("sender", "recipient")]}
+    recipient = User.objects.filter(username=str(body["recipient"])).first()
+    if recipient is None or recipient == me:
+        raise ValueError("Pick another existing user as recipient.")
+    if throttled(request, f"write{me.pk}", limit=120):
+        return fail("Too many requests.", 429)
+    if Share.objects.filter(recipient=recipient).count() >= MAX_INBOX:
+        raise ValueError("Recipient's inbox is full.")
+    iv, ct = _envelope(body)
+    crypto.b64(body["wrapped_key"], min_len=128, max_len=1024)
+    message = crypto.signing_message(me.username, recipient.username, iv, ct, body["wrapped_key"])
+    if not crypto.verify_signature(me.signing_public_key, body["signature"], message):
+        AuditLog.record("share_bad_signature", me.username, recipient=recipient.username)
+        return fail("Invalid signature.", 400)
+    share = Share.objects.create(sender=me, recipient=recipient, iv=iv, ciphertext=ct,
+                                 wrapped_key=body["wrapped_key"], signature=body["signature"],
+                                 sender_signing_public_key=me.signing_public_key)
+    AuditLog.record("share_create", me.username, recipient=recipient.username)
+    return JsonResponse(share.data(), status=201)
+
+
+@api("DELETE")
+def share_detail(request, body, pk):
+    """Sender revokes or recipient dismisses."""
+    share = Share.objects.filter(pk=pk).filter(sender=request.user).first() or \
+        Share.objects.filter(pk=pk, recipient=request.user).first()
+    if share is None:
+        return fail("Not found.", 404)
+    share.delete()
+    AuditLog.record("share_delete", request.user.username, share=pk)
+    return {}
+
+
+# ------------------------------------------------------------------ audit
+
+@api("GET")
+def audit(request, body):
+    rows = AuditLog.objects.filter(actor=request.user.username).order_by("-id")[:100]
+    return {"events": [{"time": r.timestamp.isoformat(), "event": r.event, "detail": r.detail} for r in rows],
+            "chain": AuditLog.verify()}

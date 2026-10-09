@@ -1,0 +1,98 @@
+# ZK Vault Lite
+
+A password vault where **everything is encrypted in your browser** before upload. The server stores
+only ciphertext: it can't read passwords, or even item titles. Users can share items with each other
+using RSA + AES, signed so forgeries are rejected.
+
+## Run it
+
+```bash
+./run.sh --demo     # sets up, starts http://127.0.0.1:8000, creates demo users alice_* / bob_*
+./run.sh            # same without demo users
+./run.sh --test     # all tests (python + node crypto tests)
+docker compose up --build      # alternative: run in a hardened container
+```
+
+Needs Python 3.10+ (and Node 20+ for `--demo` and the JS tests). Open the page, create an account, add
+an item, then create a second account in a private window and share an item between them.
+
+## How it works
+
+```text
+master password --Argon2id (in browser)--> master key
+   |-- HKDF "auth" --> login hash  --> sent to server (hashed again, stored)
+   '-- HKDF "enc"  --> wraps a random vault key (the server stores only the wrapped copy)
+vault key --AES-256-GCM--> items, and your RSA private keys
+```
+
+* **Login** sends only a derived hash, never the password. The key that decrypts your data comes from a
+  different branch of the derivation, so the server can't compute it.
+* **Sharing**: a random AES key encrypts the item, RSA-OAEP wraps that key for the recipient, and the
+  sender signs the bundle with RSA-PSS. The server checks the signature and so does the recipient's
+  browser. Compare the key fingerprint with the recipient out-of-band before sending.
+* **Audit log**: each entry hashes the previous one, so editing the database is detectable
+  (Activity tab).
+* **Abuse protection**: per-IP rate limit on auth endpoints, and an account lockout after 10 failed
+  logins in 15 minutes. Logins never reveal whether a username exists.
+* **Master-password change** re-wraps the vault key (no items are re-encrypted) and logs out every
+  other session.
+* **Headers**: strict CSP (no inline scripts), `no-store` on API responses, CSRF-protected sessions.
+
+## DevSecOps
+
+```bash
+tools/scan.sh                  # Bandit + Semgrep (+ OWASP ZAP if Docker and a running server) -> AI analysis
+python tools/analyze.py --bandit b.json --semgrep s.json [--zap z.json] [--offline] [--fail-on high]
+```
+
+`tools/analyze.py` normalises scanner reports, drops code snippets, redacts anything secret-looking,
+and asks the LLM (`LLM_API_KEY`, model `LLM_MODEL`, default `claude-sonnet-5-5`) to explain each
+finding and suggest a fix. Without a key, or on any API error, it uses the built-in CWE knowledge base.
+It never touches vault data, which the server can't read anyway.
+
+CI (`.github/workflows/vault-lite-ci.yml`): tests, then SAST (Bandit, Semgrep), Docker build, DAST (ZAP
+baseline against the running container), and the AI analysis in the job summary. Add an
+`LLM_API_KEY` repository secret to get LLM explanations.
+
+## Files
+
+| File | What |
+|---|---|
+| `vault/models.py` | User, Item, Share, AuditLog |
+| `vault/views.py`, `urls.py` | the whole JSON API (12 endpoints) |
+| `vault/crypto.py` | format checks and signature verification (server never decrypts) |
+| `frontend/static/js/crypto.js` | all browser cryptography |
+| `frontend/static/js/app.js` | the UI |
+| `tests/` | Python API tests, JS crypto tests, `ui.mjs` (full browser test, see its header) |
+| `demo.mjs` | creates demo users and checks browser-crypto/server interop |
+| `tools/` | `analyze.py` (AI/offline scanner analysis), `scan.sh`, ZAP rules |
+| `Dockerfile`, `docker-compose.yml` | non-root, read-only container |
+
+## What was cut from the full version
+
+Roles and the admin UI, the analyzer's web tab (it is now a command-line tool), PostgreSQL and JWT
+(sessions are used instead). The full version is in `../information_networks/`.
+
+## Security notes and known limits
+
+Defences added after a review of this code: DEBUG is off unless asked for, a real `DJANGO_SECRET_KEY` is
+required outside local development, malformed input returns 400 (never 500), usernames are
+case-insensitively unique, storage/spam caps (5000 items, 100 pending shares), per-IP and per-user rate
+limits, the client refuses weak Argon2 settings sent by the server, other users' keys are pinned
+(trust-on-first-use) and changes are flagged, the vendored Argon2 build is checked against
+`frontend/static/vendor/SHA256SUMS` by a test, and dialogs are wiped when closed.
+
+What this design **cannot** protect against (true of any web-based zero-knowledge vault):
+
+* A compromised or malicious server can serve malicious JavaScript. CSP, no third-party scripts and the
+  hash check reduce the risk but can't remove it.
+* The first time you see someone's key you must trust it: compare fingerprints out-of-band.
+* A server could hide, replay or swap *your own* items (items are bound to your user id, not to an item id).
+* A database owner can rewrite the whole audit chain. It detects casual edits, not a determined one.
+* A forgotten master password can't be recovered.
+* Lockout lets anyone lock out a known username for 15 minutes.
+* Rate limits use the client IP (`REMOTE_ADDR`) and an in-process counter, so run a single worker (the
+  Dockerfile does). Behind a reverse proxy every user would share one IP: configure the proxy accordingly.
+
+Running for real: use HTTPS (a TLS proxy), set `DJANGO_SECRET_KEY` and `DJANGO_ALLOWED_HOSTS`, keep
+`DJANGO_DEBUG` unset, and run `python manage.py clearsessions` now and then. `./run.sh` is for local use.
