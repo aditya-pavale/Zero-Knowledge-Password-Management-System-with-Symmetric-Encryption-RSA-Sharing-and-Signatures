@@ -103,7 +103,7 @@ async function loadVault() {
   const bad = (why) => { throw new Error(`Vault integrity check FAILED: ${why}. Do not trust or edit this vault; the server may have been tampered with.`); };
   if (manifest.seq === 0) {
     if (records.length) bad("items exist but no signed manifest does");
-  } else if (!(await c.verifyManifest({ signingPublicKey: me.signing_public_key, userId: me.id, seq: manifest.seq, entries, signature: manifest.signature }))) {
+  } else if (!(await c.verifyManifest({ signingPublicKey: keys.signingPublicKey, userId: me.id, seq: manifest.seq, entries, signature: manifest.signature }))) {
     bad("the item list does not match what you last signed (items hidden, removed, replaced or rolled back)");
   }
   if (!remember(`seq:${me.id}`, manifest.seq)) bad("the server returned an older state than this browser has seen");
@@ -181,7 +181,13 @@ function authView() {
           const kdf = checkKdf(await api("POST", "/prelogin", { username }));
           const { authHash, encKey } = await c.deriveLoginSecrets(password, kdf.kdf_salt, kdf);
           me = await api("POST", "/login", { username, auth_hash: authHash });
-          keys = await c.unlockAccount(me, encKey);
+          try {
+            keys = await c.unlockAccount(me, encKey);
+          } catch (e) {  // wrong data from the server: don't stay half logged in
+            await api("POST", "/logout", {}).catch(() => {});
+            me = keys = null;
+            throw e;
+          }
         }
         resetLock();
         render();
@@ -216,7 +222,7 @@ async function vaultView() {
   catch (e) { return h("div", { class: "card item broken" }, h("h3", {}, "Vault not trusted"), h("p", { class: "error" }, e.message)); }
   const items = await Promise.all(state.records.map(async (r) => {
     try {
-      const item = await c.openItem({ vaultKey: keys.vaultKey, signingPublicKey: me.signing_public_key, userId: me.id, record: r });
+      const item = await c.openItem({ vaultKey: keys.vaultKey, signingPublicKey: keys.signingPublicKey, userId: me.id, record: r });
       if (!remember(`ver:${me.id}:${r.uid}`, r.version)) throw new Error("rollback");
       return { id: r.id, uid: r.uid, version: r.version, ...item };
     } catch (e) {
@@ -364,7 +370,7 @@ async function activityView() {
 // ---------------------------------------------------------------- settings
 
 async function settingsView() {
-  const [encFp, sigFp] = await Promise.all([c.fingerprint(me.encryption_public_key), c.fingerprint(me.signing_public_key)]);
+  const [encFp, sigFp] = await Promise.all([c.fingerprint(keys.encryptionPublicKey), c.fingerprint(keys.signingPublicKey)]);
   const cur = h("input", { type: "password", autocomplete: "current-password", required: true });
   const next = h("input", { type: "password", autocomplete: "new-password", required: true });
   const next2 = h("input", { type: "password", autocomplete: "new-password", required: true });

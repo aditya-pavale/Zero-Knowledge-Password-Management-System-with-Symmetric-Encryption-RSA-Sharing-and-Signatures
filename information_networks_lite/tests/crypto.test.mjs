@@ -122,3 +122,18 @@ test("signed manifest detects hidden, replaced and rolled-back items", async () 
   assert.ok(!(await c.verifyManifest({ signingPublicKey: payload.signing_public_key, userId: 8, seq: 2, entries: full, signature: sig })));
   assert.ok(await check(0, new Map(), await sign(0, new Map())));             // empty vault is signable too
 });
+
+test("unlock refuses public keys the server substituted (signing and encryption)", async () => {
+  const alice = await c.createAccount("alice2", "Tr0ub4dor&3-horse-staple-a2", KDF);
+  const mallory = await c.createAccount("mallory2", "Tr0ub4dor&3-horse-staple-m2", KDF);
+  const secrets = await c.deriveLoginSecrets("Tr0ub4dor&3-horse-staple-a2", alice.payload.kdf_salt, alice.payload);
+  // honest profile: unlock works and returns locally derived public keys
+  const ok = await c.unlockAccount(alice.payload, secrets.encKey);
+  assert.equal(ok.signingPublicKey, alice.payload.signing_public_key);
+  assert.equal(ok.encryptionPublicKey, alice.payload.encryption_public_key);
+  // a server that swaps in its own signing key (to re-sign a doctored vault) is refused
+  await assert.rejects(c.unlockAccount({ ...alice.payload, signing_public_key: mallory.payload.signing_public_key }, secrets.encKey), /don't match your private keys/);
+  await assert.rejects(c.unlockAccount({ ...alice.payload, encryption_public_key: mallory.payload.encryption_public_key }, secrets.encKey), /don't match your private keys/);
+  // even a syntactically valid key that is simply someone else's (e.g. the encryption key reused) is refused
+  await assert.rejects(c.unlockAccount({ ...alice.payload, signing_public_key: alice.payload.encryption_public_key }, secrets.encKey), /don't match/);
+});

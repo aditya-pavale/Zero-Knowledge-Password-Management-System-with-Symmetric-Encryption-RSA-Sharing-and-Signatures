@@ -42,7 +42,7 @@ console.log(`created ${alice.user.username} / ${bob.user.username} (passwords: a
 
 const item = { title: "Demo: email", username: "alice@example.com", password: "s3cret-demo-pw", url: "https://mail.example.com", notes: "" };
 const uid = globalThis.crypto.randomUUID();
-const userId = alice.user.id, signingPublicKey = alice.user.signing_public_key;
+const userId = alice.user.id, signingPublicKey = alice.keys.signingPublicKey;
 const mk = { vaultKey: alice.keys.vaultKey, signingPrivateKey: alice.keys.signingPrivateKey, userId };
 const manifest = async (seq, entries) => ({ seq, signature: await c.signManifest({ signingPrivateKey: mk.signingPrivateKey, userId, seq, entries: new Map(entries) }) });
 const seal = async (id, version, it, seq, entries) => ({ ...(await c.sealItem({ ...mk, uid: id, version, item: it })), manifest: await manifest(seq, entries) });

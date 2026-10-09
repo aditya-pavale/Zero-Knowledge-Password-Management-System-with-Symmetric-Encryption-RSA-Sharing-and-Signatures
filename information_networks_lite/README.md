@@ -53,6 +53,9 @@ vault key --AES-256-GCM--> items, and your RSA private keys
   (in the same database transaction as the change). On every load the browser checks that list against
   what the server returned, so items that were *hidden, deleted, added, swapped or rolled back* are
   detected on any device and the vault refuses edits until you investigate.
+* **Your own keys are checked locally.** After unlocking, the browser derives the public keys from your
+  decrypted private keys and refuses to continue if the server's copy differs. Without this, a server
+  could substitute its own signing key and re-sign a doctored vault.
 * **Login** sends only a derived hash, never the password. The key that decrypts your data comes from a
   different branch of the derivation, so the server can't compute it.
 * **Sharing**: a random AES key encrypts the item, RSA-OAEP wraps that key for the recipient, and the

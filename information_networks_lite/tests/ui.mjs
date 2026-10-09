@@ -3,6 +3,7 @@
 //   ./run.sh &                       # server on :8000 with an EMPTY database (rm db.sqlite3 first)
 //   BASE=http://127.0.0.1:8000 CHROME=/usr/bin/google-chrome node tests/ui.mjs
 //   (optional) TAMPER_CMD / UNTAMPER_CMD: shell commands that corrupt / restore a stored signature
+//   (optional) SWAP_CMD / UNSWAP_CMD: shell commands that replace / restore the user's signing public key
 //   (optional) HIDE_CMD / UNHIDE_CMD: shell commands that secretly hide / restore an item in the database
 // Not part of `./run.sh --test` because it needs a browser and a fresh database.
 import { execSync } from "node:child_process";
@@ -75,6 +76,15 @@ try {
     await A.getByRole("button", { name: "Vault", exact: true }).click();
     await A.getByText("Vault integrity check FAILED").waitFor(T);
     execSync(process.env.UNHIDE_CMD);
+  });
+  if (process.env.SWAP_CMD) await step("server swapping the user's signing key is refused at unlock", async () => {
+    execSync(process.env.SWAP_CMD);
+    await A.getByRole("button", { name: "Lock", exact: true }).click();
+    await A.locator("#u").fill("alice"); await A.locator("#p").fill(pwA);
+    await A.getByRole("button", { name: "Unlock" }).click();
+    await A.locator("#toast.error", { hasText: "don't match your private keys" }).waitFor(T);
+    await A.getByRole("button", { name: "+ New item" }).waitFor({ state: "detached", timeout: 3000 });
+    execSync(process.env.UNSWAP_CMD);
   });
   await step("reload -> must log in again -> item decrypts", async () => {
     await A.reload();
