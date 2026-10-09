@@ -1,21 +1,35 @@
-# export DJANGO_SECRET_KEY=$(openssl rand -base64 48)
+# export DJANGO_SECRET_KEY=$(openssl rand -base64 48) POSTGRES_PASSWORD=$(openssl rand -hex 16)
 # docker compose up --build     then open http://localhost:8000
-# (SQLite lives in the "vaultdata" volume. Put a TLS proxy in front for real use.)
+# PostgreSQL stores only ciphertext, salts and public keys. It is not published to the host.
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: vault
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD, e.g. export POSTGRES_PASSWORD=$(openssl rand -hex 16)}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   web:
     build: .
     image: zk-vault-lite:local
+    depends_on:
+      db: { condition: service_healthy }
     environment:
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?set DJANGO_SECRET_KEY, e.g. export DJANGO_SECRET_KEY=$(openssl rand -base64 48)}
       DJANGO_DEBUG: "false"
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
-      DJANGO_SECURE_SSL_REDIRECT: "false"
-      DJANGO_DB: /data/db.sqlite3
+      DJANGO_SECURE_SSL_REDIRECT: "false"   # plain HTTP locally; use a TLS proxy in front for real use
+      DATABASE_URL: postgres://vault:${POSTGRES_PASSWORD}@db:5432/vault
     ports: ["127.0.0.1:8000:8000"]
-    volumes: ["vaultdata:/data"]
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
 volumes:
-  vaultdata:
+  pgdata:

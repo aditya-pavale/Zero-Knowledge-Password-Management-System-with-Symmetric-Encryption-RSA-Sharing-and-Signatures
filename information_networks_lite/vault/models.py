@@ -4,7 +4,7 @@ import threading
 
 from django.contrib.auth.models import AbstractUser
 from django.core.validators import RegexValidator
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.utils import timezone
 
 
@@ -32,15 +32,24 @@ class User(AbstractUser):
 
 
 class Item(models.Model):
-    """One vault entry: AES-256-GCM ciphertext made in the browser. Even the title is encrypted."""
+    """One vault entry: AES-256-GCM ciphertext made in the browser (even the title is encrypted),
+    signed by the owner with RSA-PSS over (user, uid, version, iv, ciphertext). The server verifies
+    the signature on every write; the browser verifies it again on every read."""
 
     owner = models.ForeignKey(User, on_delete=models.CASCADE, related_name="items")
+    uid = models.CharField(max_length=36)          # client-generated UUID, bound into AAD + signature
+    version = models.PositiveIntegerField(default=1)  # +1 per edit; stops stale/replayed overwrites
     iv = models.CharField(max_length=24)
     ciphertext = models.TextField()
+    signature = models.TextField()
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["owner", "uid"], name="unique_item_uid_per_owner")]
+
     def data(self):
-        return {"id": self.id, "iv": self.iv, "ciphertext": self.ciphertext}
+        return {"id": self.id, "uid": self.uid, "version": self.version, "iv": self.iv,
+                "ciphertext": self.ciphertext, "signature": self.signature}
 
 
 class Share(models.Model):
@@ -83,6 +92,9 @@ class AuditLog(models.Model):
     def record(cls, event, actor="", **detail):
         """Never pass secrets in `detail`."""
         with _audit_lock, transaction.atomic():
+            if connection.vendor == "postgresql":  # also serialize across processes
+                with connection.cursor() as cursor:
+                    cursor.execute(f"LOCK TABLE {cls._meta.db_table} IN EXCLUSIVE MODE")
             last = cls.objects.order_by("-id").first()
             row = cls(timestamp=timezone.now(), actor=actor, event=event, detail=detail,
                       prev_hash=last.entry_hash if last else "0" * 64)

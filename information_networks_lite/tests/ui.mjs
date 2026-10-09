@@ -2,7 +2,9 @@
 //   npm i playwright-core            # once, anywhere on your NODE_PATH
 //   ./run.sh &                       # server on :8000 with an EMPTY database (rm db.sqlite3 first)
 //   BASE=http://127.0.0.1:8000 CHROME=/usr/bin/google-chrome node tests/ui.mjs
+//   (optional) TAMPER_CMD / UNTAMPER_CMD: shell commands that corrupt / restore a stored ciphertext
 // Not part of `./run.sh --test` because it needs a browser and a fresh database.
+import { execSync } from "node:child_process";
 import { chromium } from "playwright-core";
 const BASE = process.env.BASE || "http://127.0.0.1:8000";
 const browser = await chromium.launch({ executablePath: process.env.CHROME || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
@@ -57,6 +59,14 @@ try {
     await A.getByText("Nothing here yet.").waitFor();
     await A.getByPlaceholder("Search titles...").fill("bank");
     await A.getByRole("heading", { name: "My Bank" }).waitFor();
+  });
+  if (process.env.TAMPER_CMD) await step("database-level tampering is detected and rejected", async () => {
+    // TAMPER_CMD runs a shell command that edits a stored ciphertext directly in the database.
+    execSync(process.env.TAMPER_CMD);
+    await A.getByRole("button", { name: "Activity", exact: true }).click();
+    await A.getByRole("button", { name: "Vault", exact: true }).click();
+    await A.getByRole("heading", { name: /rejected: signature invalid/ }).waitFor(T);
+    execSync(process.env.UNTAMPER_CMD);   // restore, so the rest of the flow continues
   });
   await step("reload -> must log in again -> item decrypts", async () => {
     await A.reload();

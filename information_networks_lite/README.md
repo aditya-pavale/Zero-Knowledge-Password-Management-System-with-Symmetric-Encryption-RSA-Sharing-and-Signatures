@@ -13,8 +13,28 @@ using RSA + AES, signed so forgeries are rejected.
 docker compose up --build      # alternative: run in a hardened container
 ```
 
+To use PostgreSQL instead of SQLite (the Docker setup always does):
+
+```bash
+sudo -u postgres psql -c "CREATE USER vault WITH PASSWORD 'vault';" -c "CREATE DATABASE vault OWNER vault;"
+DATABASE_URL=postgres://vault:vault@localhost:5432/vault ./run.sh
+```
+
 Needs Python 3.10+ (and Node 20+ for `--demo` and the JS tests). Open the page, create an account, add
 an item, then create a second account in a private window and share an item between them.
+
+## Mapping to the project abstract
+
+| Abstract | Implementation |
+|---|---|
+| Client-side symmetric encryption before cloud sync | AES-256-GCM in the browser (Web Crypto); server stores only ciphertext |
+| Key derived from the master password (PBKDF2 / Argon2) | Argon2id (64 MiB, 3 passes) + HKDF; the encryption key never leaves the browser |
+| RSA-wrapped session key for sharing | random AES key per share, wrapped with the recipient's RSA-OAEP public key |
+| Digital signatures for origin and integrity of **synced and shared** data | RSA-PSS on shares *and* on every synced item; verified by server and browser |
+| Server only handles auth and ciphertext | Django: validates formats, verifies signatures, never decrypts |
+| PostgreSQL storing blobs, salts, public keys | PostgreSQL via `DATABASE_URL` (Docker uses it); SQLite only for zero-setup local use |
+| Web Crypto API client, OpenSSL-backed server utilities | `crypto.subtle` + vendored Argon2 WASM; Python `cryptography` (OpenSSL) |
+| Git, Chrome/Firefox testing | this repo; real-Chrome test in `tests/ui.mjs` |
 
 ## How it works
 
@@ -25,6 +45,10 @@ master password --Argon2id (in browser)--> master key
 vault key --AES-256-GCM--> items, and your RSA private keys
 ```
 
+* **Signed sync.** Every vault item is also signed (RSA-PSS) by its owner over its user id, a client-made
+  UUID, a version number and the ciphertext. The server verifies the signature on every write (so a
+  stolen session without your keys can't write items); your browser verifies it again on every read, so
+  modified, swapped or replayed-under-another-id items are rejected and shown as "rejected".
 * **Login** sends only a derived hash, never the password. The key that decrypts your data comes from a
   different branch of the derivation, so the server can't compute it.
 * **Sharing**: a random AES key encrypts the item, RSA-OAEP wraps that key for the recipient, and the
@@ -60,7 +84,7 @@ baseline against the running container), and the AI analysis in the job summary.
 |---|---|
 | `vault/models.py` | User, Item, Share, AuditLog |
 | `vault/views.py`, `urls.py` | the whole JSON API (12 endpoints) |
-| `vault/crypto.py` | format checks and signature verification (server never decrypts) |
+| `vault/crypto.py` | format checks and signature verification for shares and items (server never decrypts) |
 | `frontend/static/js/crypto.js` | all browser cryptography |
 | `frontend/static/js/app.js` | the UI |
 | `tests/` | Python API tests, JS crypto tests, `ui.mjs` (full browser test, see its header) |
@@ -70,8 +94,8 @@ baseline against the running container), and the AI analysis in the job summary.
 
 ## What was cut from the full version
 
-Roles and the admin UI, the analyzer's web tab (it is now a command-line tool), PostgreSQL and JWT
-(sessions are used instead). The full version is in `../information_networks/`.
+Roles and the admin UI, the analyzer's web tab (it is now a command-line tool) and JWT (sessions are
+used instead). The full version is in `../information_networks/`.
 
 ## Security notes and known limits
 
@@ -87,7 +111,9 @@ What this design **cannot** protect against (true of any web-based zero-knowledg
 * A compromised or malicious server can serve malicious JavaScript. CSP, no third-party scripts and the
   hash check reduce the risk but can't remove it.
 * The first time you see someone's key you must trust it: compare fingerprints out-of-band.
-* A server could hide, replay or swap *your own* items (items are bound to your user id, not to an item id).
+* A server can still *hide or delete* your items, or replay an older signed version: your browser flags a
+  lower version than it has seen before, but a brand-new device can't know (a signed manifest of all
+  items would be needed to close this).
 * A database owner can rewrite the whole audit chain. It detects casual edits, not a determined one.
 * A forgotten master password can't be recovered.
 * Lockout lets anyone lock out a known username for 15 minutes.

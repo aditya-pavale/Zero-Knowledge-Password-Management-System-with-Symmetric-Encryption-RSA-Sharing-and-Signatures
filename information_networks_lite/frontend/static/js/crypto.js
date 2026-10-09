@@ -4,7 +4,7 @@
 //   master password --Argon2id(salt, params)--> master key (32 bytes, never leaves the browser)
 //   master key --HKDF-SHA256("vault-auth-v1")--> auth hash   (sent to server as the login secret)
 //   master key --HKDF-SHA256("vault-enc-v1")---> enc key     (wraps the vault key)
-//   vault key (random 256-bit) --AES-256-GCM--> items, RSA private keys
+//   vault key (random 256-bit) --AES-256-GCM--> items, RSA private keys; items are also RSA-PSS signed
 //
 // Sharing (hybrid): random AES key K encrypts the item; RSA-OAEP(recipient) wraps K;
 // the sender signs everything with RSA-PSS.
@@ -119,7 +119,7 @@ const aad = {
   vaultKey: (username) => `vault-key-v1:${username}`,
   oaepPriv: (username) => `rsa-oaep-priv-v1:${username}`,
   pssPriv: (username) => `rsa-pss-priv-v1:${username}`,
-  item: (userId) => `vault-item-v1:${userId}`,
+  item: (userId, uid, version) => `vault-item-v1:${userId}:${uid}:${version}`,
   share: (sender, recipient) => `vault-share-v1:${sender}|${recipient}`,
 };
 
@@ -217,12 +217,29 @@ export async function rewrapVaultKey(profile, currentPassword, newPassword, kdfP
 
 // ---------------------------------------------------------------- vault items
 
-export async function encryptItem(vaultKey, userId, item) {
-  return aesEncrypt(vaultKey, utf8(JSON.stringify(item)), aad.item(userId));
+// Every synced item is AES-GCM encrypted AND signed (RSA-PSS) by its owner. The ciphertext is bound
+// to (user, uid, version) through the AAD, and the signature covers the same fields, so a server can
+// neither alter an item, swap it for another one, nor replay it under another user/version unnoticed.
+
+// Must match vault/crypto.py:item_signing_message
+export function itemSigningMessage({ userId, uid, version, iv, ciphertext }) {
+  return utf8(["vault-item-v1", userId, uid, version, iv, ciphertext].join("|"));
 }
 
-export async function decryptItem(vaultKey, userId, record) {
-  const bytes = await aesDecrypt(vaultKey, record.iv, record.ciphertext, aad.item(userId));
+export async function sealItem({ vaultKey, signingPrivateKey, userId, uid, version, item }) {
+  const { iv, ciphertext } = await aesEncrypt(vaultKey, utf8(JSON.stringify(item)), aad.item(userId, uid, version));
+  const signature = b64encode(await subtle.sign({ name: "RSA-PSS", saltLength: PSS_SALT_LENGTH },
+    signingPrivateKey, itemSigningMessage({ userId, uid, version, iv, ciphertext })));
+  return { uid, version, iv, ciphertext, signature };
+}
+
+// Verifies the signature first, then decrypts. Throws if either check fails.
+export async function openItem({ vaultKey, signingPublicKey, userId, record }) {
+  const key = await subtle.importKey("spki", b64decode(signingPublicKey), RSA_PSS, false, ["verify"]);
+  const ok = await subtle.verify({ name: "RSA-PSS", saltLength: PSS_SALT_LENGTH }, key,
+    b64decode(record.signature), itemSigningMessage({ userId, ...record }));
+  if (!ok) throw new Error("Item signature is invalid: it was not written by you or was modified");
+  const bytes = await aesDecrypt(vaultKey, record.iv, record.ciphertext, aad.item(userId, record.uid, record.version));
   return JSON.parse(decoder.decode(bytes));
 }
 

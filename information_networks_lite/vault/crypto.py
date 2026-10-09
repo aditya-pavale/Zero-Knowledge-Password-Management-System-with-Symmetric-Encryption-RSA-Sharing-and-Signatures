@@ -50,6 +50,11 @@ def signing_message(sender, recipient, iv, ciphertext, wrapped_key):
     return "|".join(["vault-share-v1", sender, recipient, iv, ciphertext, wrapped_key]).encode()
 
 
+def item_signing_message(user_id, uid, version, iv, ciphertext):
+    """Must match itemSigningMessage() in frontend/static/js/crypto.js."""
+    return "|".join(["vault-item-v1", str(user_id), uid, str(version), iv, ciphertext]).encode()
+
+
 def verify_signature(public_key_b64, signature_b64, message):
     try:
         rsa_public_key(public_key_b64).verify(
