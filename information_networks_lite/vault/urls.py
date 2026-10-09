@@ -10,6 +10,7 @@ urlpatterns = [
     path("login", v.login_view),
     path("logout", v.logout_view),
     path("change-password", v.change_password),
+    path("delete-account", v.delete_account),
     path("me", v.me),
     path("users/<str:username>/keys", v.public_keys),
     path("items", v.items),

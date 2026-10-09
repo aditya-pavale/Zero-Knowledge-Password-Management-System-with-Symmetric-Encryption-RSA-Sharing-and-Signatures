@@ -3,6 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#4338ca">
   <title>ZK Vault Lite</title>
   <link rel="icon" href="{% static 'favicon.svg' %}" type="image/svg+xml">
   <link rel="stylesheet" href="{% static 'css/style.css' %}">
@@ -11,11 +13,14 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">&#128274; ZK Vault Lite</div>
-    <nav id="nav" class="nav"></nav>
+    <div class="brand"><span class="mark" aria-hidden="true">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.4 8.2-8 9-4.6-.8-8-4-8-9V6l8-3z"/><path d="M9 12l2 2 4-4"/></svg>
+    </span>ZK Vault</div>
+    <nav id="nav" class="nav" aria-label="Main"></nav>
+    <div id="userbox" class="userbox"></div>
   </header>
-  <main id="app" class="container"><noscript>This vault encrypts in your browser and needs JavaScript.</noscript></main>
-  <div id="toast" class="toast" role="status" hidden></div>
+  <main id="app" class="container"><noscript>This vault encrypts everything in your browser and needs JavaScript.</noscript></main>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <dialog id="modal" class="modal"></dialog>
 </body>
 </html>

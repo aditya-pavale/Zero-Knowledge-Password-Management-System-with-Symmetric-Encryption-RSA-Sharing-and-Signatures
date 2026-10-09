@@ -1,14 +1,27 @@
 """Settings for the lite vault. Secure by default: DEBUG is OFF unless DJANGO_DEBUG=true
 (manage.py / run.sh turn it on for local development) and a real DJANGO_SECRET_KEY is required."""
 import os
+import secrets
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEBUG = os.environ.get("DJANGO_DEBUG", "false").lower() in {"1", "true", "yes"}
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or (
-    "dev-only-insecure-key" if DEBUG or "pytest" in sys.modules else None)
+
+
+def _dev_secret_key():
+    """Local development only: a random key created once per checkout (never a shared constant)."""
+    if "pytest" in sys.modules:
+        return "test-only-secret-key"
+    path = BASE_DIR / ".dev_secret_key"
+    if not path.exists():
+        path.write_text(secrets.token_urlsafe(64))
+        path.chmod(0o600)
+    return path.read_text().strip()
+
+
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or (_dev_secret_key() if DEBUG or "pytest" in sys.modules else None)
 if not SECRET_KEY:
     raise RuntimeError("Set DJANGO_SECRET_KEY (a long random string) or run with DJANGO_DEBUG=true")
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")]

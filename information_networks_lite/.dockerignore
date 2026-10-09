@@ -4,3 +4,6 @@ db.sqlite3
 .pytest_cache
 node_modules
 reports
+.dev_secret_key
+.git
+tests
