@@ -12,7 +12,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, login, logout, update_session_auth_hash
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import DataError, IntegrityError, transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from django.shortcuts import render
@@ -30,6 +30,22 @@ def index(request):
     return render(request, "index.html")
 
 
+def contains_nul(value):
+    """PostgreSQL text columns cannot hold NUL characters (SQLite can): refuse them up front, anywhere in the JSON."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if "\x00" in item:
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
 def api(*methods, auth=True):
     """Parse JSON body, enforce method/login, turn ValueError into a 400."""
     def deco(fn):
@@ -43,8 +59,11 @@ def api(*methods, auth=True):
                 body = json.loads(request.body or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("JSON object expected")
+                if contains_nul(body) or contains_nul(list(kwargs.values())):
+                    raise ValueError("NUL characters are not allowed")
                 result = fn(request, body, **kwargs)
-            except (ValueError, KeyError, TypeError, AttributeError, ValidationError) as exc:  # malformed input is a 400, never a 500
+            # malformed input is a 400, never a 500 (RecursionError: absurdly deep JSON; DataError: backstop for the database)
+            except (ValueError, KeyError, TypeError, AttributeError, ValidationError, RecursionError, DataError) as exc:
                 return JsonResponse({"detail": str(exc) or "Bad request"}, status=400)
             return result if hasattr(result, "status_code") else JsonResponse(result, safe=False)
         return view

@@ -19,9 +19,14 @@ JUNK = [
     {"recipient": None, "iv": 1, "ciphertext": 2, "wrapped_key": 3, "signature": 4},
     {"recipient": "alice", "iv": b64(os.urandom(12)), "ciphertext": "!!!", "wrapped_key": "", "signature": ""},
     {"current_auth_hash": 1, "new_auth_hash": None, "kdf_salt": [], "kdf_memory_kib": "big", "protected_vault_key": 7},
+    # NUL characters: PostgreSQL refuses them in text parameters, SQLite does not
+    {"username": "a\u0000b", "auth_hash": "x"}, {"username": "\u0000", "auth_hash": "\u0000"},
+    {"recipient": "bo\u0000b", "iv": "x", "ciphertext": "x", "wrapped_key": "x", "signature": "x"},
+    {"current_auth_hash": "a\u0000", "auth_hash": "\u0000" * 40}, {"username": "x" * 100000},
+    {"manifest": {"seq": 1, "signature": "\u0000"}, "uid": "\u0000" * 36, "version": 1, "iv": "\u0000", "ciphertext": "\u0000", "signature": "\u0000"},
     {"auth_hash": {"x": 1}}, {"kdf_memory_kib": 10 ** 12, "kdf_iterations": -5, "kdf_parallelism": 0},
 ]
-RAW = ["", "not json", "{", "[1,", "null", "\ud800".encode("utf-8", "surrogatepass").decode("latin1"), "{" * 200 + "}" * 200]
+RAW = ["[" * 100000, "", "not json", "{", "[1,", "null", "\ud800".encode("utf-8", "surrogatepass").decode("latin1"), "{" * 200 + "}" * 200]
 
 
 def send(client, method, path, body):
@@ -38,6 +43,8 @@ def endpoints():
             for sub in pattern.url_patterns:
                 route = str(pattern.pattern) + str(sub.pattern)
                 paths.append("/" + route.replace("<int:pk>", "1").replace("<str:username>", "alice"))
+                paths.append("/" + route.replace("<int:pk>", "99999999999999999999").replace("<str:username>", "a%00b"))   # bigint overflow, NUL in path
+                paths.append("/" + route.replace("<int:pk>", "0").replace("<str:username>", "x" * 5000))
     return paths
 
 

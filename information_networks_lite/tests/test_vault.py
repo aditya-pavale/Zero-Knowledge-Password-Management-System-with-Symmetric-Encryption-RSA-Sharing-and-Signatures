@@ -454,3 +454,19 @@ def test_recycled_username_does_not_inherit_the_old_owners_history(alice):
     events = [e["event"] for e in again.client.get("/api/audit").json()["events"]]
     assert events == ["register"], events                     # none of the previous owner's events
     assert AuditLog.objects.filter(event="item_create").exists()  # (the log itself is kept intact for the chain)
+
+
+def test_nul_characters_are_a_400_on_every_database(alice):
+    """PostgreSQL cannot store NUL in text columns; SQLite can. Both must answer 400, never 500."""
+    c = Client(raise_request_exception=False)
+    for path, body in [("login", {"username": "a\u0000b", "auth_hash": "x"}), ("prelogin", {"username": "\u0000"}),
+                       ("register", {"username": "a\u0000b"}), ("login", {"username": "x", "auth_hash": "\u0000" * 5})]:
+        assert post(c, path, body).status_code == 400, path
+    assert post(alice.client, "shares", {"recipient": "bo\u0000b"}).status_code == 400
+    assert alice.client.get("/api/users/a%00b/keys").status_code == 400
+    assert alice.client.get("/api/items/99999999999999999999").status_code in (404, 405)   # huge id: no overflow 500
+
+
+def test_absurdly_deep_json_is_a_400(db):
+    c = Client(raise_request_exception=False)
+    assert c.post("/api/login", "[" * 100000, content_type="application/json").status_code == 400

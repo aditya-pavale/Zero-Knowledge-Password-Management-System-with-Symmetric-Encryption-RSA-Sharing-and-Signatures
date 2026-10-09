@@ -109,7 +109,7 @@ used instead). The full version is in `../information_networks/`.
 ## Security notes and known limits
 
 Defences added after a review of this code: DEBUG is off unless asked for, a real `DJANGO_SECRET_KEY` is
-required outside local development, malformed input returns 400 (never 500), usernames are
+required outside local development, malformed input returns 400 (never 500, including NUL characters that PostgreSQL rejects and absurdly deep JSON, fuzz-tested on both databases), usernames are
 case-insensitively unique, storage/spam caps (5000 items, 100 pending shares), per-IP and per-user rate
 limits, wrong-password attempts on password change / account deletion are locked out like logins, the audit
 endpoint is rate-limited and reveals no system-wide numbers, the client refuses weak *and* absurdly large
