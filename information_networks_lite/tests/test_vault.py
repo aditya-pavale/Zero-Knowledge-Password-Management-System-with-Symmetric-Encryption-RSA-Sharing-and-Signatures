@@ -3,13 +3,14 @@ RSA keys are real so signature checks are genuine."""
 import base64
 import json
 import os
+import uuid
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from django.test import Client
 
-from vault.crypto import signing_message
+from vault.crypto import item_signing_message, signing_message
 from vault.models import AuditLog
 
 b64 = lambda raw: base64.b64encode(raw).decode()
@@ -40,6 +41,14 @@ class Person:
         r = post(self.client, "register", payload)
         assert r.status_code == 200, r.content
         self.id = r.json()["id"]
+
+    def item_body(self, uid=None, version=1, **tamper):
+        """A signed item, the way the browser makes one (the ciphertext itself is random here)."""
+        uid = uid or str(uuid.uuid4())
+        iv, ct = b64(os.urandom(12)), b64(os.urandom(48))
+        msg = item_signing_message(self.id, uid, version, iv, ct)
+        sig = b64(self.sign.sign(msg, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256()))
+        return {"uid": uid, "version": version, "iv": iv, "ciphertext": ct, "signature": sig, **tamper}
 
     def share_body(self, to, **tamper):
         iv, ct, wk = b64(os.urandom(12)), b64(os.urandom(48)), b64(os.urandom(384))
@@ -83,7 +92,7 @@ def test_duplicate_username_rejected(alice):
 
 def test_items_need_login_and_are_private(alice, bob):
     assert Client().get("/api/items").status_code == 401
-    created = post(alice.client, "items", {"iv": b64(os.urandom(12)), "ciphertext": b64(os.urandom(48))})
+    created = post(alice.client, "items", alice.item_body())
     assert created.status_code == 201
     item_id = created.json()["id"]
     assert bob.client.get("/api/items").json() == []
@@ -92,7 +101,7 @@ def test_items_need_login_and_are_private(alice, bob):
 
 
 def test_item_rejects_malformed_blob(alice):
-    assert post(alice.client, "items", {"iv": "short", "ciphertext": "x"}).status_code == 400
+    assert post(alice.client, "items", alice.item_body(iv="short")).status_code == 400
 
 
 def test_valid_share_is_delivered_and_revocable(alice, bob):
@@ -129,7 +138,7 @@ def test_audit_chain_detects_tampering(alice):
 
 
 def test_audit_never_logs_secrets(alice):
-    post(alice.client, "items", {"iv": b64(os.urandom(12)), "ciphertext": b64(os.urandom(48))})
+    post(alice.client, "items", alice.item_body())
     dump = json.dumps(list(AuditLog.objects.values("event", "detail")))
     assert alice.auth_hash not in dump and "ciphertext" not in dump
 
@@ -201,13 +210,12 @@ def test_inbox_cap(alice, bob, monkeypatch):
 def test_item_cap(alice, monkeypatch):
     import vault.views as v
     monkeypatch.setattr(v, "MAX_ITEMS", 1)
-    blob = {"iv": b64(os.urandom(12)), "ciphertext": b64(os.urandom(48))}
-    assert post(alice.client, "items", blob).status_code == 201
-    assert post(alice.client, "items", blob).status_code == 400
+    assert post(alice.client, "items", alice.item_body()).status_code == 201
+    assert post(alice.client, "items", alice.item_body()).status_code == 400
 
 
 def test_oversized_request_rejected(alice):
-    big = {"iv": b64(os.urandom(12)), "ciphertext": b64(os.urandom(300 * 1024))}
+    big = alice.item_body(ciphertext=b64(os.urandom(300 * 1024)))
     assert post(alice.client, "items", big).status_code in (400, 413)
 
 
@@ -249,3 +257,38 @@ def test_debug_is_off_unless_asked(monkeypatch):
     monkeypatch.setitem(sys.modules, "pytest", pytest)
     importlib.reload(settings)
     assert settings.DEBUG is False
+
+
+# ---------------------------------------------------------------- signed items
+
+def test_unsigned_or_forged_items_rejected(alice, bob):
+    body = alice.item_body()
+    assert post(alice.client, "items", {k: v for k, v in body.items() if k != "signature"}).status_code == 400
+    assert post(alice.client, "items", {**body, "ciphertext": b64(os.urandom(48))}).status_code == 400  # tampered
+    assert post(alice.client, "items", bob.item_body()).status_code == 400  # bob's signature, alice's session
+    assert post(alice.client, "items", alice.item_body(version=2)).status_code == 400  # must start at 1
+    assert alice.client.get("/api/items").json() == []
+
+
+def test_signature_cannot_be_moved_to_another_uid(alice):
+    a = alice.item_body()
+    assert post(alice.client, "items", {**a, "uid": str(uuid.uuid4())}).status_code == 400
+
+
+def test_item_update_requires_next_version_and_valid_signature(alice):
+    first = alice.item_body()
+    item = post(alice.client, "items", first).json()
+    put = lambda body: alice.client.put(f"/api/items/{item['id']}", json.dumps(body), content_type="application/json")
+    assert put(alice.item_body(uid=first["uid"], version=1)).status_code == 400   # replay / stale
+    assert put(alice.item_body(uid=first["uid"], version=3)).status_code == 400   # skipped version
+    assert put(alice.item_body(uid=first["uid"], version=2, signature=first["signature"])).status_code == 400
+    ok = put(alice.item_body(uid=first["uid"], version=2))
+    assert ok.status_code == 200 and ok.json()["version"] == 2
+    # the stored uid can't be changed by an update
+    assert put(alice.item_body(uid=str(uuid.uuid4()), version=3)).status_code == 400
+
+
+def test_same_uid_allowed_for_different_users(alice, bob):
+    uid = str(uuid.uuid4())
+    assert post(alice.client, "items", alice.item_body(uid=uid)).status_code == 201
+    assert post(bob.client, "items", bob.item_body(uid=uid)).status_code == 201

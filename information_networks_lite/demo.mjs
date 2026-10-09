@@ -41,11 +41,19 @@ const bob = await signUp(`bob${suffix}`, "bob-demo-master-password?");
 console.log(`created ${alice.user.username} / ${bob.user.username} (passwords: alice-demo-master-password! / bob-demo-master-password?)`);
 
 const item = { title: "Demo: email", username: "alice@example.com", password: "s3cret-demo-pw", url: "https://mail.example.com", notes: "" };
-const stored = await alice.api("POST", "/items", await c.encryptItem(alice.keys.vaultKey, alice.user.id, item));
+const uid = globalThis.crypto.randomUUID();
+const seal = (version, it) => c.sealItem({ vaultKey: alice.keys.vaultKey, signingPrivateKey: alice.keys.signingPrivateKey, userId: alice.user.id, uid, version, item: it });
+const stored = await alice.api("POST", "/items", await seal(1, item));
 assert.ok(!JSON.stringify(stored).includes("s3cret"), "server must only hold ciphertext");
 const [back] = await alice.api("GET", "/items");
-assert.deepEqual(await c.decryptItem(alice.keys.vaultKey, alice.user.id, back), item);
-console.log("item: encrypted in JS, stored, fetched, decrypted ✓");
+const open = (record) => c.openItem({ vaultKey: alice.keys.vaultKey, signingPublicKey: alice.user.signing_public_key, userId: alice.user.id, record });
+assert.deepEqual(await open(back), item);
+console.log("item: encrypted + signed in JS, stored, fetched, verified, decrypted ✓");
+const fresh = await c.sealItem({ vaultKey: alice.keys.vaultKey, signingPrivateKey: alice.keys.signingPrivateKey, userId: alice.user.id, uid: globalThis.crypto.randomUUID(), version: 1, item });
+await assert.rejects(alice.api("POST", "/items", { ...fresh, signature: back.signature }), /signature/);
+await alice.api("PUT", `/items/${back.id}`, await seal(2, { ...item, notes: "edited" }));
+await assert.rejects(alice.api("PUT", `/items/${back.id}`, await seal(2, item)), /conflict/);
+console.log("server rejects forged signatures and stale versions ✓");
 
 const bobKeys = await alice.api("GET", `/users/${bob.user.username}/keys`);
 assert.equal(await c.fingerprint(bobKeys.encryption_public_key), bobKeys.fingerprint);

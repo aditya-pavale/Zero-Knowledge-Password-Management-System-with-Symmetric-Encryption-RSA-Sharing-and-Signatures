@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from datetime import timedelta
 from functools import wraps
 
@@ -195,6 +196,19 @@ def _envelope(body):
     return body["iv"], body["ciphertext"]
 
 
+UID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _signed_item(user, body, uid, version):
+    """Check iv/ciphertext format and that `user` signed exactly (uid, version, iv, ciphertext)."""
+    iv, ct = _envelope(body)
+    message = crypto.item_signing_message(user.pk, uid, version, iv, ct)
+    if not crypto.verify_signature(user.signing_public_key, body["signature"], message):
+        AuditLog.record("item_bad_signature", user.username, uid=uid)
+        raise ValueError("Invalid item signature.")
+    return iv, ct, body["signature"]
+
+
 @api("GET", "POST")
 def items(request, body):
     if request.method == "GET":
@@ -203,8 +217,13 @@ def items(request, body):
         return fail("Too many requests.", 429)
     if request.user.items.count() >= MAX_ITEMS:
         raise ValueError("Item limit reached.")
-    iv, ct = _envelope(body)
-    item = Item.objects.create(owner=request.user, iv=iv, ciphertext=ct)
+    uid = body["uid"]
+    if not isinstance(uid, str) or not UID_RE.match(uid) or body["version"] != 1:
+        raise ValueError("Bad item id or version.")
+    if request.user.items.filter(uid=uid).exists():
+        raise ValueError("Item already exists.")
+    iv, ct, sig = _signed_item(request.user, body, uid, 1)
+    item = Item.objects.create(owner=request.user, uid=uid, version=1, iv=iv, ciphertext=ct, signature=sig)
     AuditLog.record("item_create", request.user.username, item=item.id)
     return JsonResponse(item.data(), status=201)
 
@@ -218,7 +237,10 @@ def item_detail(request, body, pk):
         item.delete()
         AuditLog.record("item_delete", request.user.username, item=pk)
         return {}
-    item.iv, item.ciphertext = _envelope(body)
+    if body["version"] != item.version + 1:  # also rejects stale writes from an out-of-date tab/device
+        raise ValueError(f"Version conflict: expected {item.version + 1}.")
+    item.iv, item.ciphertext, item.signature = _signed_item(request.user, body, item.uid, item.version + 1)
+    item.version += 1
     item.save()
     AuditLog.record("item_update", request.user.username, item=pk)
     return item.data()

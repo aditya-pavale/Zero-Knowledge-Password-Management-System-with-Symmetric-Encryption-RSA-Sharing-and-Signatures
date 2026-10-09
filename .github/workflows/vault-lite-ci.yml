@@ -11,7 +11,16 @@ defaults: { run: { working-directory: information_networks_lite } }
 jobs:
   test:
     runs-on: ubuntu-latest
-    env: { DJANGO_SECRET_KEY: ci-only-key }
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_DB: vault, POSTGRES_USER: vault, POSTGRES_PASSWORD: vault }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U vault" --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DJANGO_SECRET_KEY: ci-only-key
+      DATABASE_URL: postgres://vault:vault@localhost:5432/vault
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -51,10 +60,10 @@ jobs:
   dast:
     runs-on: ubuntu-latest
     needs: build
-    env: { DJANGO_SECRET_KEY: ci-only-key }
+    env: { DJANGO_SECRET_KEY: ci-only-key, POSTGRES_PASSWORD: ci-only-db-password }
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose up -d --build   # needs DJANGO_SECRET_KEY from the job env
+      - run: docker compose up -d --build
       - run: |
           for i in $(seq 40); do curl -fsS http://localhost:8000/api/health && break; sleep 2; done
       - run: |

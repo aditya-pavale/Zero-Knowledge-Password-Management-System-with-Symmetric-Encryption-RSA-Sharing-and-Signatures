@@ -81,6 +81,21 @@ function pin(username, kind, fingerprint) {
   } catch { return "new"; }  // storage unavailable: no pinning, fingerprints are still shown
 }
 
+const sealMine = (uid, version, item) =>
+  c.sealItem({ vaultKey: keys.vaultKey, signingPrivateKey: keys.signingPrivateKey, userId: me.id, uid, version, item });
+
+// Remember the highest version of each item this browser has seen; a lower one means the server
+// replayed an older (validly signed) copy.
+function noteVersion(uid, version) {
+  const key = `ver:${me.id}:${uid}`;
+  try {
+    const seen = Number(localStorage.getItem(key) || 0);
+    if (version < seen) return false;
+    localStorage.setItem(key, String(version));
+  } catch { /* storage unavailable: no rollback detection */ }
+  return true;
+}
+
 // ---------------------------------------------------------------- auto-lock
 
 let lockTimer;
@@ -153,8 +168,14 @@ function authView() {
 async function vaultView() {
   const records = await api("GET", "/items");
   const items = await Promise.all(records.map(async (r) => {
-    try { return { id: r.id, ...(await c.decryptItem(keys.vaultKey, me.id, r)) }; }
-    catch { return { id: r.id, title: "(cannot decrypt)", broken: true }; }
+    try {
+      const item = await c.openItem({ vaultKey: keys.vaultKey, signingPublicKey: me.signing_public_key, userId: me.id, record: r });
+      if (!noteVersion(r.uid, r.version)) throw new Error("rollback");
+      return { id: r.id, uid: r.uid, version: r.version, ...item };
+    } catch (e) {
+      const why = e.message === "rollback" ? "older version replayed by the server" : "signature invalid or data modified";
+      return { id: r.id, title: `(rejected: ${why})`, broken: true };
+    }
   }));
   const list = h("div", { class: "grid" });
   const search = h("input", { class: "grow", placeholder: "Search titles..." , oninput: () => draw() });
@@ -206,8 +227,14 @@ function editDialog(it = {}) {
       h("button", { onclick: act(async () => {
         const item = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
         if (!item.title.trim()) throw new Error("Title is required.");
-        const blob = await c.encryptItem(keys.vaultKey, me.id, item);
-        await (it.id ? api("PUT", `/items/${it.id}`, blob) : api("POST", "/items", blob));
+        if (it.id) {
+          await api("PUT", `/items/${it.id}`, await sealMine(it.uid, it.version + 1, item));
+          noteVersion(it.uid, it.version + 1);
+        } else {
+          const uid = crypto.randomUUID();
+          await api("POST", "/items", await sealMine(uid, 1, item));
+          noteVersion(uid, 1);
+        }
         m.close();
         render();
       }) }, "Save")));
@@ -266,7 +293,7 @@ async function sharesView() {
       error ? h("p", { class: "error small" }, error) : h("p", { class: "small" }, `Username: ${item.username || "-"}`),
       h("div", { class: "actions wrap" },
         item ? h("button", { class: "small", onclick: act(async () => {
-          await api("POST", "/items", await c.encryptItem(keys.vaultKey, me.id, item));
+          await api("POST", "/items", await sealMine(crypto.randomUUID(), 1, item));
           await api("DELETE", `/shares/${s.id}`);
           toast("Saved to your vault");
           render();

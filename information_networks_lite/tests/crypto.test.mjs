@@ -30,12 +30,23 @@ test("register -> unlock -> encrypt/decrypt item round trip", async () => {
 
   const unlocked = await c.unlockAccount({ ...payload }, secrets.encKey);
   const item = { title: "GitHub", username: "alice", password: "s3cret!", url: "", notes: "" };
-  const record = await c.encryptItem(session.vaultKey, 1, item);
+  const uid = globalThis.crypto.randomUUID();
+  const seal = (extra = {}) => c.sealItem({ vaultKey: session.vaultKey, signingPrivateKey: session.signingPrivateKey, userId: 1, uid, version: 1, item, ...extra });
+  const open = (record, extra = {}) => c.openItem({ vaultKey: unlocked.vaultKey, signingPublicKey: payload.signing_public_key, userId: 1, record, ...extra });
+  const record = await seal();
   assert.ok(!record.ciphertext.includes("s3cret"));
-  assert.deepEqual(await c.decryptItem(unlocked.vaultKey, 1, record), item);
+  assert.deepEqual(await open(record), item);
 
-  // AAD binds the item to its owner: replaying it under another user id fails.
-  await assert.rejects(c.decryptItem(unlocked.vaultKey, 2, record));
+  // Replay under another user id, a changed version or a different uid is rejected...
+  await assert.rejects(open(record, { userId: 2 }));
+  await assert.rejects(open({ ...record, version: 2 }));
+  await assert.rejects(open({ ...record, uid: globalThis.crypto.randomUUID() }));
+  // ...as is any tampering with the ciphertext (signature breaks) or a signature from another key.
+  const flipped = c.b64decode(record.ciphertext); flipped[0] ^= 1;
+  await assert.rejects(open({ ...record, ciphertext: c.b64encode(flipped) }), /signature/);
+  const other = await c.createAccount("mallory", "Tr0ub4dor&3-horse-staple-2", KDF);
+  const forged = await c.sealItem({ vaultKey: session.vaultKey, signingPrivateKey: other.session.signingPrivateKey, userId: 1, uid, version: 1, item });
+  await assert.rejects(open(forged), /signature/);
 });
 
 test("wrong master password cannot unwrap the vault key", async () => {
@@ -78,12 +89,12 @@ test("hybrid share: sign, verify, decrypt; tampering is rejected", async () => {
 
 test("master password change keeps the same vault key", async () => {
   const { payload, session } = await c.createAccount("carol", "first-master-password-1!", KDF);
-  const record = await c.encryptItem(session.vaultKey, 5, { title: "x", password: "y" });
+  const record = await c.sealItem({ vaultKey: session.vaultKey, signingPrivateKey: session.signingPrivateKey, userId: 5, uid: "u-1", version: 1, item: { title: "x", password: "y" } });
   const change = await c.rewrapVaultKey(payload, "first-master-password-1!", "second-master-password-2?", KDF);
   const next = await c.deriveLoginSecrets("second-master-password-2?", change.kdf_salt, change);
   assert.equal(next.authHash, change.new_auth_hash);
   const unlocked = await c.unlockAccount({ ...payload, ...change }, next.encKey);
-  assert.deepEqual(await c.decryptItem(unlocked.vaultKey, 5, record), { title: "x", password: "y" });
+  assert.deepEqual(await c.openItem({ vaultKey: unlocked.vaultKey, signingPublicKey: payload.signing_public_key, userId: 5, record }), { title: "x", password: "y" });
 });
 
 test("password generator honours length and character sets", () => {

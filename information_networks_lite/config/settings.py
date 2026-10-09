@@ -3,6 +3,7 @@
 import os
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEBUG = os.environ.get("DJANGO_DEBUG", "false").lower() in {"1", "true", "yes"}
@@ -33,8 +34,20 @@ TEMPLATES = [{
     "DIRS": [BASE_DIR / "frontend" / "templates"],
     "OPTIONS": {"context_processors": ["django.template.context_processors.request"]},
 }]
-DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3",
-                         "NAME": os.environ.get("DJANGO_DB", BASE_DIR / "db.sqlite3")}}
+def _database():
+    """PostgreSQL when DATABASE_URL=postgres://user:pass@host:port/name is set, else SQLite (zero setup)."""
+    url = os.environ.get("DATABASE_URL", "")
+    if not url:
+        return {"ENGINE": "django.db.backends.sqlite3", "NAME": os.environ.get("DJANGO_DB", BASE_DIR / "db.sqlite3")}
+    u = urlparse(url)
+    if u.scheme not in {"postgres", "postgresql"}:
+        raise RuntimeError("DATABASE_URL must start with postgres:// (or leave it unset for SQLite)")
+    return {"ENGINE": "django.db.backends.postgresql", "NAME": u.path.lstrip("/"), "USER": unquote(u.username or ""),
+            "PASSWORD": unquote(u.password or ""), "HOST": u.hostname or "localhost", "PORT": u.port or 5432,
+            "CONN_MAX_AGE": 60}
+
+
+DATABASES = {"default": _database()}
 AUTH_USER_MODEL = "vault.User"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 USE_TZ = True
