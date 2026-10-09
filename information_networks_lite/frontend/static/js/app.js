@@ -84,16 +84,61 @@ function pin(username, kind, fingerprint) {
 const sealMine = (uid, version, item) =>
   c.sealItem({ vaultKey: keys.vaultKey, signingPrivateKey: keys.signingPrivateKey, userId: me.id, uid, version, item });
 
-// Remember the highest version of each item this browser has seen; a lower one means the server
-// replayed an older (validly signed) copy.
-function noteVersion(uid, version) {
-  const key = `ver:${me.id}:${uid}`;
+// Remember (per browser) the newest manifest number and item versions we have seen. A lower one means
+// the server replayed an older, validly signed state.
+function remember(key, value) {
   try {
     const seen = Number(localStorage.getItem(key) || 0);
-    if (version < seen) return false;
-    localStorage.setItem(key, String(version));
-  } catch { /* storage unavailable: no rollback detection */ }
+    if (value < seen) return false;
+    localStorage.setItem(key, String(value));
+  } catch { /* storage unavailable: no rollback memory */ }
   return true;
+}
+
+// Download the vault and check the signed manifest against it. Throws if anything was hidden,
+// removed, replaced or rolled back; edits are refused in that case (we would be signing a bad state).
+async function loadVault() {
+  const { items: records, manifest } = await api("GET", "/items");
+  const entries = new Map(records.map((r) => [r.uid, r.version]));
+  const bad = (why) => { throw new Error(`Vault integrity check FAILED: ${why}. Do not trust or edit this vault; the server may have been tampered with.`); };
+  if (manifest.seq === 0) {
+    if (records.length) bad("items exist but no signed manifest does");
+  } else if (!(await c.verifyManifest({ signingPublicKey: me.signing_public_key, userId: me.id, seq: manifest.seq, entries, signature: manifest.signature }))) {
+    bad("the item list does not match what you last signed (items hidden, removed, replaced or rolled back)");
+  }
+  if (!remember(`seq:${me.id}`, manifest.seq)) bad("the server returned an older state than this browser has seen");
+  return { records, seq: manifest.seq, entries };
+}
+
+// Manifest for the vault as it will be after the change (version null = deleted).
+async function nextManifest(state, uid, version) {
+  const entries = new Map(state.entries);
+  if (version === null) entries.delete(uid); else entries.set(uid, version);
+  const seq = state.seq + 1;
+  return { seq, signature: await c.signManifest({ signingPrivateKey: keys.signingPrivateKey, userId: me.id, seq, entries }) };
+}
+
+const written = (manifest) => remember(`seq:${me.id}`, manifest.seq);
+
+async function addItem(item) {
+  const state = await loadVault(), uid = crypto.randomUUID();
+  const body = { ...(await sealMine(uid, 1, item)), manifest: await nextManifest(state, uid, 1) };
+  await api("POST", "/items", body);
+  written(body.manifest);
+}
+
+async function editItem(it, item) {
+  const state = await loadVault();
+  const body = { ...(await sealMine(it.uid, it.version + 1, item)), manifest: await nextManifest(state, it.uid, it.version + 1) };
+  await api("PUT", `/items/${it.id}`, body);
+  written(body.manifest);
+}
+
+async function deleteItem(it) {
+  const state = await loadVault();
+  const body = { manifest: await nextManifest(state, it.uid, null) };
+  await api("DELETE", `/items/${it.id}`, body);
+  written(body.manifest);
 }
 
 // ---------------------------------------------------------------- auto-lock
@@ -166,11 +211,13 @@ function authView() {
 // ---------------------------------------------------------------- vault
 
 async function vaultView() {
-  const records = await api("GET", "/items");
-  const items = await Promise.all(records.map(async (r) => {
+  let state;
+  try { state = await loadVault(); }
+  catch (e) { return h("div", { class: "card item broken" }, h("h3", {}, "Vault not trusted"), h("p", { class: "error" }, e.message)); }
+  const items = await Promise.all(state.records.map(async (r) => {
     try {
       const item = await c.openItem({ vaultKey: keys.vaultKey, signingPublicKey: me.signing_public_key, userId: me.id, record: r });
-      if (!noteVersion(r.uid, r.version)) throw new Error("rollback");
+      if (!remember(`ver:${me.id}:${r.uid}`, r.version)) throw new Error("rollback");
       return { id: r.id, uid: r.uid, version: r.version, ...item };
     } catch (e) {
       const why = e.message === "rollback" ? "older version replayed by the server" : "signature invalid or data modified";
@@ -207,7 +254,7 @@ function itemCard(it) {
       h("button", { class: "small secondary", onclick: () => shareDialog(it) }, "Share"),
       h("button", { class: "small danger", onclick: act(async () => {
         if (!confirm("Delete this item?")) return;
-        await api("DELETE", `/items/${it.id}`);
+        await deleteItem(it);
         render();
       }) }, "Delete")));
 }
@@ -227,14 +274,7 @@ function editDialog(it = {}) {
       h("button", { onclick: act(async () => {
         const item = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
         if (!item.title.trim()) throw new Error("Title is required.");
-        if (it.id) {
-          await api("PUT", `/items/${it.id}`, await sealMine(it.uid, it.version + 1, item));
-          noteVersion(it.uid, it.version + 1);
-        } else {
-          const uid = crypto.randomUUID();
-          await api("POST", "/items", await sealMine(uid, 1, item));
-          noteVersion(uid, 1);
-        }
+        await (it.id ? editItem(it, item) : addItem(item));
         m.close();
         render();
       }) }, "Save")));
@@ -293,7 +333,7 @@ async function sharesView() {
       error ? h("p", { class: "error small" }, error) : h("p", { class: "small" }, `Username: ${item.username || "-"}`),
       h("div", { class: "actions wrap" },
         item ? h("button", { class: "small", onclick: act(async () => {
-          await api("POST", "/items", await sealMine(crypto.randomUUID(), 1, item));
+          await addItem(item);
           await api("DELETE", `/shares/${s.id}`);
           toast("Saved to your vault");
           render();

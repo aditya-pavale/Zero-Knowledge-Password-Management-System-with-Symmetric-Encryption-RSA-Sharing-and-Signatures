@@ -243,6 +243,25 @@ export async function openItem({ vaultKey, signingPublicKey, userId, record }) {
   return JSON.parse(decoder.decode(bytes));
 }
 
+// Signed manifest: the owner signs the complete list of (uid, version) after every change, so a
+// device can tell if the server hid, removed, replaced or rolled back anything. Must match
+// vault/crypto.py:manifest_message. `entries` is a Map(uid -> version).
+export function manifestMessage(userId, seq, entries) {
+  const listing = [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([u, v]) => `${u}:${v}`).join(",");
+  return utf8(`vault-manifest-v1|${userId}|${seq}|${listing}`);
+}
+
+export async function signManifest({ signingPrivateKey, userId, seq, entries }) {
+  return b64encode(await subtle.sign({ name: "RSA-PSS", saltLength: PSS_SALT_LENGTH }, signingPrivateKey,
+    manifestMessage(userId, seq, entries)));
+}
+
+export async function verifyManifest({ signingPublicKey, userId, seq, entries, signature }) {
+  const key = await subtle.importKey("spki", b64decode(signingPublicKey), RSA_PSS, false, ["verify"]);
+  return subtle.verify({ name: "RSA-PSS", saltLength: PSS_SALT_LENGTH }, key, b64decode(signature),
+    manifestMessage(userId, seq, entries));
+}
+
 // ---------------------------------------------------------------- sharing + signatures
 
 // Must match vault_project/cryptoutils.py:share_signing_message

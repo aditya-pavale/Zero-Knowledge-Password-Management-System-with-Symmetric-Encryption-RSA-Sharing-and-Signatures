@@ -107,3 +107,18 @@ test("password generator honours length and character sets", () => {
   assert.ok(c.masterPasswordProblems("short", "x").length > 0);
   assert.deepEqual(c.masterPasswordProblems("Gl4ss-Orbit-Pepper-Canyon!", "dave"), []);
 });
+
+test("signed manifest detects hidden, replaced and rolled-back items", async () => {
+  const { payload, session } = await c.createAccount("erin", "Tr0ub4dor&3-horse-staple-erin", KDF);
+  const sign = (seq, entries) => c.signManifest({ signingPrivateKey: session.signingPrivateKey, userId: 9, seq, entries });
+  const check = (seq, entries, signature) => c.verifyManifest({ signingPublicKey: payload.signing_public_key, userId: 9, seq, entries, signature });
+  const full = new Map([["b-uid", 1], ["a-uid", 2]]);
+  const sig = await sign(2, full);
+  assert.ok(await check(2, new Map([["a-uid", 2], ["b-uid", 1]]), sig));      // order doesn't matter
+  assert.ok(!(await check(2, new Map([["a-uid", 2]]), sig)));                  // an item was hidden
+  assert.ok(!(await check(2, new Map([...full, ["c-uid", 1]]), sig)));         // an item was added
+  assert.ok(!(await check(2, new Map([["b-uid", 1], ["a-uid", 1]]), sig)));    // rolled back to an older version
+  assert.ok(!(await check(3, full, sig)));                                     // different sequence number
+  assert.ok(!(await c.verifyManifest({ signingPublicKey: payload.signing_public_key, userId: 8, seq: 2, entries: full, signature: sig })));
+  assert.ok(await check(0, new Map(), await sign(0, new Map())));             // empty vault is signable too
+});

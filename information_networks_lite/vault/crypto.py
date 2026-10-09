@@ -55,6 +55,13 @@ def item_signing_message(user_id, uid, version, iv, ciphertext):
     return "|".join(["vault-item-v1", str(user_id), uid, str(version), iv, ciphertext]).encode()
 
 
+def manifest_message(user_id, seq, entries):
+    """Signed list of every item the user owns: "vault-manifest-v1|<user>|<seq>|uid:ver,uid:ver,...".
+    Must match manifestMessage() in frontend/static/js/crypto.js."""
+    listing = ",".join(f"{uid}:{version}" for uid, version in sorted(entries))
+    return f"vault-manifest-v1|{user_id}|{seq}|{listing}".encode()
+
+
 def verify_signature(public_key_b64, signature_b64, message):
     try:
         rsa_public_key(public_key_b64).verify(

@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from django.test import Client
 
-from vault.crypto import item_signing_message, signing_message
+from vault.crypto import item_signing_message, manifest_message, signing_message
 from vault.models import AuditLog
 
 b64 = lambda raw: base64.b64encode(raw).decode()
@@ -31,6 +31,7 @@ class Person:
         self.sign = rsa.generate_private_key(65537, 2048)
         self.enc = rsa.generate_private_key(65537, 2048)
         self.client = Client()
+        self.seq, self.entries = 0, {}
         payload = {
             "username": name, "auth_hash": self.auth_hash, "kdf_salt": b64(os.urandom(16)),
             "kdf_memory_kib": 65536, "kdf_iterations": 3, "kdf_parallelism": 1,
@@ -42,13 +43,46 @@ class Person:
         assert r.status_code == 200, r.content
         self.id = r.json()["id"]
 
-    def item_body(self, uid=None, version=1, **tamper):
-        """A signed item, the way the browser makes one (the ciphertext itself is random here)."""
+    def manifest(self, entries, seq=None):
+        """Signed manifest of `entries` ({uid: version}) at sequence number `seq` (default: next)."""
+        seq = self.seq + 1 if seq is None else seq
+        msg = manifest_message(self.id, seq, entries.items())
+        return {"seq": seq, "signature": b64(self.sign.sign(msg, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256()))}
+
+    def item_body(self, uid=None, version=1, entries=None, **tamper):
+        """A signed item plus the manifest for the vault after adding/updating it, like the browser sends."""
         uid = uid or str(uuid.uuid4())
         iv, ct = b64(os.urandom(12)), b64(os.urandom(48))
         msg = item_signing_message(self.id, uid, version, iv, ct)
         sig = b64(self.sign.sign(msg, padding.PSS(padding.MGF1(hashes.SHA256()), 32), hashes.SHA256()))
-        return {"uid": uid, "version": version, "iv": iv, "ciphertext": ct, "signature": sig, **tamper}
+        entries = {**self.entries, uid: version} if entries is None else entries
+        return {"uid": uid, "version": version, "iv": iv, "ciphertext": ct, "signature": sig,
+                "manifest": self.manifest(entries), **tamper}
+
+    def create(self, **tamper):
+        body = self.item_body(**tamper)
+        r = post(self.client, "items", body)
+        if r.status_code == 201:
+            self.seq += 1
+            self.entries[body["uid"]] = body["version"]
+        return r
+
+    def update(self, item, version, **tamper):
+        body = self.item_body(uid=item["uid"], version=version, **tamper)
+        r = self.client.put(f"/api/items/{item['id']}", json.dumps(body), content_type="application/json")
+        if r.status_code == 200:
+            self.seq += 1
+            self.entries[item["uid"]] = version
+        return r
+
+    def delete(self, item, **manifest_override):
+        entries = {k: v for k, v in self.entries.items() if k != item["uid"]}
+        body = {"manifest": {**self.manifest(entries), **manifest_override}}
+        r = self.client.delete(f"/api/items/{item['id']}", json.dumps(body), content_type="application/json")
+        if r.status_code == 200:
+            self.seq += 1
+            self.entries = entries
+        return r
 
     def share_body(self, to, **tamper):
         iv, ct, wk = b64(os.urandom(12)), b64(os.urandom(48)), b64(os.urandom(384))
@@ -92,16 +126,16 @@ def test_duplicate_username_rejected(alice):
 
 def test_items_need_login_and_are_private(alice, bob):
     assert Client().get("/api/items").status_code == 401
-    created = post(alice.client, "items", alice.item_body())
+    created = alice.create()
     assert created.status_code == 201
     item_id = created.json()["id"]
-    assert bob.client.get("/api/items").json() == []
+    assert bob.client.get("/api/items").json()["items"] == []
     assert bob.client.delete(f"/api/items/{item_id}").status_code == 404
-    assert len(alice.client.get("/api/items").json()) == 1
+    assert len(alice.client.get("/api/items").json()["items"]) == 1
 
 
 def test_item_rejects_malformed_blob(alice):
-    assert post(alice.client, "items", alice.item_body(iv="short")).status_code == 400
+    assert alice.create(iv="short").status_code == 400
 
 
 def test_valid_share_is_delivered_and_revocable(alice, bob):
@@ -138,7 +172,7 @@ def test_audit_chain_detects_tampering(alice):
 
 
 def test_audit_never_logs_secrets(alice):
-    post(alice.client, "items", alice.item_body())
+    alice.create()
     dump = json.dumps(list(AuditLog.objects.values("event", "detail")))
     assert alice.auth_hash not in dump and "ciphertext" not in dump
 
@@ -210,13 +244,12 @@ def test_inbox_cap(alice, bob, monkeypatch):
 def test_item_cap(alice, monkeypatch):
     import vault.views as v
     monkeypatch.setattr(v, "MAX_ITEMS", 1)
-    assert post(alice.client, "items", alice.item_body()).status_code == 201
-    assert post(alice.client, "items", alice.item_body()).status_code == 400
+    assert alice.create().status_code == 201
+    assert alice.create().status_code == 400
 
 
 def test_oversized_request_rejected(alice):
-    big = alice.item_body(ciphertext=b64(os.urandom(300 * 1024)))
-    assert post(alice.client, "items", big).status_code in (400, 413)
+    assert alice.create(ciphertext=b64(os.urandom(300 * 1024))).status_code in (400, 413)
 
 
 def test_user_lookup_is_rate_limited(alice, bob):
@@ -259,15 +292,15 @@ def test_debug_is_off_unless_asked(monkeypatch):
     assert settings.DEBUG is False
 
 
-# ---------------------------------------------------------------- signed items
+# ---------------------------------------------------------------- signed items + manifest
 
 def test_unsigned_or_forged_items_rejected(alice, bob):
     body = alice.item_body()
     assert post(alice.client, "items", {k: v for k, v in body.items() if k != "signature"}).status_code == 400
     assert post(alice.client, "items", {**body, "ciphertext": b64(os.urandom(48))}).status_code == 400  # tampered
-    assert post(alice.client, "items", bob.item_body()).status_code == 400  # bob's signature, alice's session
-    assert post(alice.client, "items", alice.item_body(version=2)).status_code == 400  # must start at 1
-    assert alice.client.get("/api/items").json() == []
+    assert post(alice.client, "items", bob.item_body()).status_code == 400  # bob's signatures, alice's session
+    assert alice.create(version=2).status_code == 400  # must start at 1
+    assert alice.client.get("/api/items").json()["items"] == []
 
 
 def test_signature_cannot_be_moved_to_another_uid(alice):
@@ -276,19 +309,76 @@ def test_signature_cannot_be_moved_to_another_uid(alice):
 
 
 def test_item_update_requires_next_version_and_valid_signature(alice):
-    first = alice.item_body()
-    item = post(alice.client, "items", first).json()
-    put = lambda body: alice.client.put(f"/api/items/{item['id']}", json.dumps(body), content_type="application/json")
-    assert put(alice.item_body(uid=first["uid"], version=1)).status_code == 400   # replay / stale
-    assert put(alice.item_body(uid=first["uid"], version=3)).status_code == 400   # skipped version
-    assert put(alice.item_body(uid=first["uid"], version=2, signature=first["signature"])).status_code == 400
-    ok = put(alice.item_body(uid=first["uid"], version=2))
+    item = alice.create().json()
+    uid = item["uid"]
+    assert alice.update(item, 1).status_code == 400                                  # replay / stale
+    assert alice.update(item, 3, entries={uid: 3}).status_code == 400                # skipped version
+    assert alice.update(item, 2, signature=item["signature"]).status_code == 400    # old signature reused
+    ok = alice.update(item, 2)
     assert ok.status_code == 200 and ok.json()["version"] == 2
-    # the stored uid can't be changed by an update
-    assert put(alice.item_body(uid=str(uuid.uuid4()), version=3)).status_code == 400
+    assert alice.update({**item, "uid": str(uuid.uuid4())}, 3).status_code == 400    # uid can't change
 
 
 def test_same_uid_allowed_for_different_users(alice, bob):
     uid = str(uuid.uuid4())
-    assert post(alice.client, "items", alice.item_body(uid=uid)).status_code == 201
-    assert post(bob.client, "items", bob.item_body(uid=uid)).status_code == 201
+    assert alice.create(uid=uid).status_code == 201
+    assert bob.create(uid=uid).status_code == 201
+
+
+def test_manifest_matches_server_state_and_is_signed(alice):
+    assert alice.client.get("/api/items").json()["manifest"] == {"seq": 0, "signature": ""}
+    a, b = alice.create().json(), alice.create().json()
+    alice.update(a, 2)
+    got = alice.client.get("/api/items").json()
+    assert got["manifest"]["seq"] == 3
+    entries = {i["uid"]: i["version"] for i in got["items"]}
+    assert entries == {a["uid"]: 2, b["uid"]: 1} == alice.entries
+    # exactly what the browser verifies on load
+    from vault.crypto import verify_signature
+    assert verify_signature(spki(alice.sign), got["manifest"]["signature"], manifest_message(alice.id, 3, entries.items()))
+
+
+def test_manifest_must_describe_the_real_vault(alice):
+    alice.create()
+    other = str(uuid.uuid4())
+    # manifest that lists an item that isn't there / omits the new one is refused (and nothing is written)
+    r = alice.create(manifest=alice.manifest({other: 1}))
+    assert r.status_code == 400
+    r = alice.create(manifest=alice.manifest(alice.entries))  # forgets to include the new item
+    assert r.status_code == 400
+    assert len(alice.client.get("/api/items").json()["items"]) == 1
+
+
+def test_manifest_sequence_must_advance_by_one(alice):
+    alice.create()
+    body = alice.item_body()
+    for seq in (alice.seq, alice.seq + 2, 0):  # replayed, skipped, reset
+        assert post(alice.client, "items", {**body, "manifest": alice.manifest({**alice.entries, body["uid"]: 1}, seq=seq)}).status_code in (400, 409)
+    assert alice.client.get("/api/items").json()["manifest"]["seq"] == 1
+
+
+def test_stale_device_gets_conflict(alice):
+    alice.create()
+    stale = alice.manifest({**alice.entries, "x": 1}, seq=1)  # a device that missed the first change
+    assert post(alice.client, "items", {**alice.item_body(), "manifest": stale}).status_code == 409
+
+
+def test_delete_requires_valid_manifest(alice):
+    a, b = alice.create().json(), alice.create().json()
+    assert alice.delete(a, signature=b64(os.urandom(256))).status_code == 400   # bad manifest signature
+    assert len(alice.client.get("/api/items").json()["items"]) == 2             # rolled back, nothing deleted
+    assert alice.delete(a).status_code == 200
+    assert [i["uid"] for i in alice.client.get("/api/items").json()["items"]] == [b["uid"]]
+
+
+def test_server_cannot_forge_manifest_for_hidden_item(alice):
+    """If the database owner deletes an item behind the scenes, the stored manifest no longer matches
+    the item list, which is exactly what the browser checks (and flags) on load."""
+    from vault.models import Item
+    a, _ = alice.create().json(), alice.create().json()
+    Item.objects.filter(uid=a["uid"]).delete()                                  # server silently hides it
+    got = alice.client.get("/api/items").json()
+    from vault.crypto import verify_signature
+    entries = {i["uid"]: i["version"] for i in got["items"]}
+    assert not verify_signature(spki(alice.sign), got["manifest"]["signature"],
+                                manifest_message(alice.id, got["manifest"]["seq"], entries.items()))
