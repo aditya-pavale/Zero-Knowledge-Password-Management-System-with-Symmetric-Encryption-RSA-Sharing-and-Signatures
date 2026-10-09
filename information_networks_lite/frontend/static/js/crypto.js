@@ -170,12 +170,36 @@ export async function createAccount(username, password, kdfParams) {
   // Re-import private keys as non-extractable for this session.
   const session = {
     vaultKey,
+    encryptionPublicKey: payload.encryption_public_key,
+    signingPublicKey: payload.signing_public_key,
     encryptionPrivateKey: await subtle.importKey("pkcs8", oaepPkcs8, RSA_OAEP, false, ["decrypt"]),
     signingPrivateKey: await subtle.importKey("pkcs8", pssPkcs8, RSA_PSS, false, ["sign"]),
   };
   oaepPkcs8.fill(0);
   pssPkcs8.fill(0);
   return { payload, session };
+}
+
+// The SPKI public key that belongs to a PKCS#8 private key, computed locally. The server hands back
+// "your" public keys at login, but they are only trustworthy if they match the private keys that were
+// decrypted with your master password: otherwise a malicious server could substitute its own signing
+// key, then delete/roll back items and re-sign everything.
+async function publicKeyOf(pkcs8, algorithm, privateUsages, publicUsages) {
+  const priv = await subtle.importKey("pkcs8", pkcs8, algorithm, true, privateUsages);
+  const { kty, n, e } = await subtle.exportKey("jwk", priv);
+  const pub = await subtle.importKey("jwk", { kty, n, e, ext: true }, algorithm, true, publicUsages);
+  return b64encode(await subtle.exportKey("spki", pub));
+}
+
+async function checkOwnPublicKeys(profile, oaepPkcs8, pssPkcs8) {
+  const [encryptionPublicKey, signingPublicKey] = await Promise.all([
+    publicKeyOf(oaepPkcs8, RSA_OAEP, ["decrypt"], ["encrypt"]),
+    publicKeyOf(pssPkcs8, RSA_PSS, ["sign"], ["verify"]),
+  ]);
+  if (encryptionPublicKey !== profile.encryption_public_key || signingPublicKey !== profile.signing_public_key) {
+    throw new Error("The server sent public keys that don't match your private keys. Refusing to continue: the server may be tampering with your account.");
+  }
+  return { encryptionPublicKey, signingPublicKey };
 }
 
 // Unwrap the vault key and RSA private keys from the profile returned at login.
@@ -185,8 +209,10 @@ export async function unlockAccount(profile, encKey) {
   vaultKeyRaw.fill(0);
   const oaepPkcs8 = await open(vaultKey, profile.encrypted_encryption_private_key, aad.oaepPriv(profile.username));
   const pssPkcs8 = await open(vaultKey, profile.encrypted_signing_private_key, aad.pssPriv(profile.username));
+  const own = await checkOwnPublicKeys(profile, oaepPkcs8, pssPkcs8);
   const session = {
     vaultKey,
+    ...own,   // encryptionPublicKey, signingPublicKey: derived locally, safe to verify against
     encryptionPrivateKey: await subtle.importKey("pkcs8", oaepPkcs8, RSA_OAEP, false, ["decrypt"]),
     signingPrivateKey: await subtle.importKey("pkcs8", pssPkcs8, RSA_PSS, false, ["sign"]),
   };
